@@ -16,6 +16,7 @@ import {
   parseBody,
   withTiming,
   subscriptionsUnavailable,
+  usageUnavailable,
 } from "../_shared";
 import { withTenant, checkResourceAccess } from "../_tenant";
 import {
@@ -335,9 +336,12 @@ export const POST = withTiming(async (req: NextRequest) => {
     if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
     // Lazy import to keep getUsageSummary out of the critical path of
     // create_checkout/create_portal which don't need it.
-    const { getUsageSummary, getBusinessPlan, getPlanLimits } = await import(
+    const { getUsageSummary, getBusinessPlan, getPlanLimits, ensureUsageLoaded } = await import(
       "@/lib/billing/enforcement"
     );
+    // This month's usage so far, which a new instance has not counted. If
+    // that read failed: retry, not "0 used".
+    if (!(await ensureUsageLoaded(businessId))) return usageUnavailable();
     const plan = getBusinessPlan(businessId);
     const limits = getPlanLimits(plan);
     const usage = getUsageSummary(businessId);

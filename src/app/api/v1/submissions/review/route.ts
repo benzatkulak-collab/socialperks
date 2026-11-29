@@ -14,6 +14,7 @@ import {
   withTiming,
   serviceUnavailable,
   subscriptionsUnavailable,
+  usageUnavailable,
   type AuthUser,
 } from "../../_shared";
 import { withTenant, checkResourceAccess } from "../../_tenant";
@@ -30,6 +31,7 @@ import type { LaunchedCampaign } from "@/lib/types";
 import { eventPublisher } from "@/lib/realtime/publisher";
 import {
   checkCompletionLimit,
+  ensureUsageLoaded,
   recordCompletion,
   getBusinessPlan,
   buildPlanLimitError,
@@ -184,6 +186,9 @@ export const POST = withTiming(async (req: NextRequest) => {
     // Cold-start: read the real plan, not "free". If the read failed, the
     // plan is not known: retry, leaving the submission pending.
     if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
+    // And this month's completions so far, which a new instance has not
+    // counted. If that read failed: retry, leaving the submission pending.
+    if (!(await ensureUsageLoaded(completionBusinessId))) return usageUnavailable();
     const completionPlan = getBusinessPlan(completionBusinessId);
     const completionCheck = checkCompletionLimit(completionBusinessId, completionPlan);
     if (!completionCheck.allowed) {

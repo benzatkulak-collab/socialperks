@@ -8,6 +8,7 @@
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { subscriptions, type Subscription } from "@/lib/billing/store";
 import { db, InMemoryConnection } from "@/lib/db/connection";
+import { captureError } from "@/lib/monitoring";
 
 const usingDb = !(db instanceof InMemoryConnection);
 
@@ -34,16 +35,17 @@ function currentMonth(): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
 }
 
+/**
+ * This instance's counter for the business's current month. On a new
+ * instance it starts at 0: a limit check must first await ensureUsageLoaded,
+ * which merges in what earlier instances counted.
+ */
 function getUsage(businessId: string): MonthlyUsage {
   const month = currentMonth();
   let usage = usageMap.get(businessId);
   if (!usage || usage.month !== month) {
     usage = { aiGenerations: 0, completions: 0, month };
     usageMap.set(businessId, usage);
-    // First time we've seen this (business, month) tuple this process —
-    // schedule a background load from Postgres to merge any usage that
-    // happened on previous instances. Idempotent across calls.
-    scheduleHydration(businessId, month, usage);
   }
   return usage;
 }
@@ -235,53 +237,62 @@ async function persistUsageDelta(
 }
 
 /**
- * Load this month's usage counters from Postgres. Called lazily by
- * getUsage on first access for a (business, month) tuple in this
- * process. After that the in-memory map is the source of truth for the
- * process's lifetime.
+ * After a business's usage could not be read, how long before it is read
+ * again. Meanwhile ensureUsageLoaded resolves false at once, so a database
+ * that is down is not queried by every request. Gates answer with
+ * Retry-After for the same time.
  */
-async function hydrateUsageFromDb(businessId: string, month: string): Promise<MonthlyUsage | null> {
-  if (!usingDb) return null;
-  try {
-    const result = await db.query<{ ai_generations: number; completions: number }>(
-      `SELECT ai_generations, completions FROM monthly_usage
-       WHERE business_id = $1 AND month = $2`,
-      [businessId, month]
-    );
-    if (result.rows.length === 0) return null;
-    return {
-      aiGenerations: Number(result.rows[0].ai_generations),
-      completions: Number(result.rows[0].completions),
-      month,
-    };
-  } catch (e) {
-    console.error(`[enforcement] usage read failed:`, e instanceof Error ? e.message : e);
-    return null;
-  }
-}
+export const USAGE_RETRY_AFTER_MS = 5_000;
+
+/** In-flight or finished load per `${businessId}:${month}`; a failed one is dropped. */
+const usageLoads = new Map<string, Promise<boolean>>();
+const usageLoadFailedAt = new Map<string, number>();
 
 /**
- * Hydration scheduler — kicks off a background load whenever a new
- * (business, month) tuple appears in getUsage. Once hydration completes
- * the in-memory counters are updated to match the DB.
+ * Read this month's stored usage for a business from Postgres and merge it
+ * into this instance's counter (Math.max, so nothing this instance already
+ * counted is lost). Runs once per (business, month) per process; concurrent
+ * callers share the in-flight read.
  *
- * Note: there's a brief window where the counter is 0-locally but
- * non-zero in the DB. Callers reading immediately after cold start may
- * pass a limit check that should fail. The window is bounded by DB
- * round-trip (~50ms) and is acceptable given (a) the alternative is
- * making every getUsage call async, (b) the leak is tiny per cold start.
+ * Resolves true once the counter holds the stored usage (or there is no
+ * database), false when the read failed. A failed read is not kept, and is
+ * not tried again for USAGE_RETRY_AFTER_MS. On false the counter holds only
+ * what this instance counted, so a business at its limit would get through:
+ * a gate that checks a limit (checkCompletionLimit, checkAiGenerationLimit)
+ * or shows the usage (getUsageSummary) answers "retry" instead
+ * (serviceUnavailable in src/app/api/v1/_shared.ts).
  */
-const _hydratedKeys = new Set<string>();
-function scheduleHydration(businessId: string, month: string, target: MonthlyUsage): void {
-  const key = `${businessId}:${month}`;
-  if (_hydratedKeys.has(key)) return;
-  _hydratedKeys.add(key);
-  void hydrateUsageFromDb(businessId, month).then((row) => {
-    if (row) {
-      target.aiGenerations = Math.max(target.aiGenerations, row.aiGenerations);
-      target.completions = Math.max(target.completions, row.completions);
+export function ensureUsageLoaded(businessId: string): Promise<boolean> {
+  if (!usingDb) return Promise.resolve(true);
+  const target = getUsage(businessId);
+  const key = `${businessId}:${target.month}`;
+  const existing = usageLoads.get(key);
+  if (existing) return existing;
+  const failedAt = usageLoadFailedAt.get(key);
+  if (failedAt !== undefined && Date.now() - failedAt < USAGE_RETRY_AFTER_MS) return Promise.resolve(false);
+  const load = (async () => {
+    try {
+      const result = await db.query<{ ai_generations: number; completions: number }>(
+        `SELECT ai_generations, completions FROM monthly_usage
+         WHERE business_id = $1 AND month = $2`,
+        [businessId, target.month]
+      );
+      const row = result.rows[0];
+      if (row) {
+        target.aiGenerations = Math.max(target.aiGenerations, Number(row.ai_generations));
+        target.completions = Math.max(target.completions, Number(row.completions));
+      }
+      usageLoadFailedAt.delete(key);
+      return true;
+    } catch (e) {
+      usageLoads.delete(key); // read again once Retry-After has passed
+      usageLoadFailedAt.set(key, Date.now());
+      captureError(e, { source: "billing.ensureUsageLoaded", businessId });
+      return false;
     }
-  });
+  })();
+  usageLoads.set(key, load);
+  return load;
 }
 
 // ─── Feature Access ─────────────────────────────────────────────────────────
@@ -375,7 +386,9 @@ export function getUsageSummary(businessId: string): UsageSummary {
 
 // ─── Testing Helpers ────────────────────────────────────────────────────────
 
-/** Clear all usage tracking. For testing only. */
+/** Clear all usage tracking, including loads and failed reads. For testing only. */
 export function _resetUsage(): void {
   usageMap.clear();
+  usageLoads.clear();
+  usageLoadFailedAt.clear();
 }
