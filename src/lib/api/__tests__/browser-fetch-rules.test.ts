@@ -38,7 +38,6 @@ const PUBLIC_READS: Record<string, string> = {
   "/api/v1/search": "campaign search; anonymous, active campaigns only",
   "/api/v1/stats/public": "the landing page's public numbers",
   "/api/v1/flags": "feature flags; with no sign-in it answers 200 with the default flags",
-  "/api/v1/discover": "campaign discovery, built from seed data",
 };
 
 const isPublic = (p: string) => Object.keys(PUBLIC_READS).some((route) => p === route || p.startsWith(`${route}/`));

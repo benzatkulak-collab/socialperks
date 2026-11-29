@@ -1,4 +1,63 @@
-import { test, expect, Page } from "@playwright/test";
+import { test, expect, Page, APIRequestContext } from "@playwright/test";
+
+/**
+ * The Discover tab lists the campaigns businesses have launched, so these
+ * tests launch one first: a demo business no other spec uses (Bloom Florist,
+ * one active campaign on the free plan) launches it through the API, as its
+ * dashboard would.
+ */
+const BLOOM = { email: "bloom@demo.com", name: "Bloom Florist" };
+const PORTAL_CAMPAIGN = "E2E portal campaign: tag our bouquets";
+
+/** Bloom Florist's live E2E campaign: found if it is there, launched if not. Returns its id. */
+async function ensureLiveCampaign(request: APIRequestContext): Promise<string> {
+  const login = await request.post("/api/v1/auth", {
+    data: { action: "login", email: BLOOM.email, pin: "1234" },
+  });
+  const loginBody = await login.json();
+  const token: string = loginBody.data.accessToken;
+  const auth = { Authorization: `Bearer ${token}` };
+
+  const own = await (await request.get("/api/v1/campaigns?perPage=100", { headers: auth })).json();
+  const live = (own.data?.campaigns ?? []).find(
+    (c: { id: string; name?: string; state: string }) => c.name === PORTAL_CAMPAIGN && c.state === "active"
+  );
+  if (live) return live.id;
+
+  const csrf = (await (await request.get("/api/v1/csrf", { headers: auth })).json()).data.csrfToken;
+  const created = await request.post("/api/v1/campaigns", {
+    headers: { ...auth, "X-CSRF-Token": csrf },
+    data: {
+      businessId: loginBody.data.user.businessId ?? loginBody.data.user.id,
+      name: PORTAL_CAMPAIGN,
+      description: "Created by the influencer portal E2E test",
+      actions: ["ig_st", "tt_vd"],
+      discountValue: 15,
+      discountType: "pct",
+      expiresInDays: 30,
+    },
+  });
+  expect(created.status()).toBe(201);
+  return (await created.json()).data.campaign.id;
+}
+
+/**
+ * Sign in as the demo creator and open Discover with Bloom Florist's campaign
+ * on it. Retried as a whole: the dev server empties its in-memory campaigns
+ * when it compiles a route for the first time (another spec can trigger that
+ * at any moment), and the next try launches the campaign again.
+ */
+async function openDiscoverWithLiveCampaign(page: Page, request: APIRequestContext): Promise<string> {
+  let campaignId = "";
+  await expect(async () => {
+    campaignId = await ensureLiveCampaign(request);
+    await page.context().clearCookies();
+    await loginAsInfluencer(page);
+    await page.getByRole("tab", { name: /Discover/ }).click();
+    await expect(page.locator(`[data-campaign-id="${campaignId}"]`)).toBeVisible({ timeout: 10000 });
+  }).toPass({ timeout: 100_000 });
+  return campaignId;
+}
 
 /**
  * Helper: login as a demo influencer user and wait for the portal to load.
@@ -77,21 +136,14 @@ test.describe("Influencer Portal Flow", () => {
       await expect(page.getByText("Profile").first()).toBeVisible();
     });
 
-    test("clicking Discover tab shows campaign marketplace", async ({ page }) => {
-      await loginAsInfluencer(page);
+    test("clicking Discover tab shows the live campaigns", async ({ page, request }) => {
+      test.setTimeout(120_000);
+      await openDiscoverWithLiveCampaign(page, request);
 
-      // Click the Discover tab
-      await page.getByText("Discover").first().click();
-
-      // Should show discover page
       await expect(
         page.getByRole("heading", { name: /Discover Campaigns/i })
-      ).toBeVisible({ timeout: 10000 });
-
-      // Should show campaign count
-      await expect(
-        page.getByText(/campaigns from local businesses/i)
       ).toBeVisible();
+      await expect(page.getByText(/\d+ live campaigns?|newest \d+ of \d+ live campaigns/i)).toBeVisible();
     });
 
     test("clicking Discover via Get Started button works", async ({ page }) => {
@@ -107,111 +159,64 @@ test.describe("Influencer Portal Flow", () => {
   });
 
   test.describe("Discover & Campaign Interaction", () => {
-    test("discover page shows campaign cards", async ({ page }) => {
-      await loginAsInfluencer(page);
-      await page.getByText("Discover").first().click();
+    test.describe.configure({ timeout: 120_000 });
 
-      await expect(
-        page.getByRole("heading", { name: /Discover Campaigns/i })
-      ).toBeVisible({ timeout: 10000 });
+    test("discover page shows a launched campaign as its business published it", async ({ page, request }) => {
+      const campaignId = await openDiscoverWithLiveCampaign(page, request);
+      const card = page.locator(`[data-campaign-id="${campaignId}"]`);
 
-      // Should show non-zero campaigns from local businesses
-      await expect(
-        page.getByText(/[1-9]\d* campaigns? from local businesses/i)
-      ).toBeVisible({ timeout: 10000 });
+      await expect(card.getByText(PORTAL_CAMPAIGN)).toBeVisible();
+      await expect(card.getByText(BLOOM.name)).toBeVisible();
+      await expect(card.getByText("Instagram Story Tag")).toBeVisible();
+      await expect(card.getByText("TikTok Video")).toBeVisible();
+      await expect(card.getByText("15% off")).toBeVisible();
     });
 
-    test("discover page has search and filter controls", async ({ page }) => {
-      await loginAsInfluencer(page);
-      await page.getByText("Discover").first().click();
+    test("discover page has search and filter controls", async ({ page, request }) => {
+      await openDiscoverWithLiveCampaign(page, request);
 
-      await expect(
-        page.getByRole("heading", { name: /Discover Campaigns/i })
-      ).toBeVisible({ timeout: 10000 });
-
-      // Search input
       await expect(
         page.getByPlaceholder(/Search campaigns or businesses/i)
       ).toBeVisible();
-
-      // Platform filter dropdown
       await expect(
         page.locator("select").first()
       ).toBeVisible();
     });
 
-    test("search filters campaigns in discover", async ({ page }) => {
-      await loginAsInfluencer(page);
-      await page.getByText("Discover").first().click();
-
-      await expect(
-        page.getByRole("heading", { name: /Discover Campaigns/i })
-      ).toBeVisible({ timeout: 10000 });
-
-      // Type a search query
+    test("search filters campaigns in discover", async ({ page, request }) => {
+      const campaignId = await openDiscoverWithLiveCampaign(page, request);
       const searchInput = page.getByPlaceholder(/Search campaigns or businesses/i);
+
       await searchInput.fill("nonexistent-search-term-xyz");
+      await expect(page.getByText(/No campaigns match your filters/i)).toBeVisible({ timeout: 5000 });
 
-      // Campaign count should update (may show 0)
-      await expect(
-        page.getByText(/0 campaigns from local businesses/i)
-      ).toBeVisible({ timeout: 5000 });
+      await searchInput.fill(BLOOM.name);
+      await expect(page.locator(`[data-campaign-id="${campaignId}"]`)).toBeVisible({ timeout: 5000 });
     });
 
-    test("clicking a campaign card opens submission modal", async ({ page }) => {
-      await loginAsInfluencer(page);
-      await page.getByText("Discover").first().click();
+    test("applying to a campaign opens the submission modal with its actions", async ({ page, request }) => {
+      const campaignId = await openDiscoverWithLiveCampaign(page, request);
 
-      await expect(
-        page.getByRole("heading", { name: /Discover Campaigns/i })
-      ).toBeVisible({ timeout: 10000 });
+      await page.locator(`[data-campaign-id="${campaignId}"]`).getByRole("button", { name: "Apply" }).click();
 
-      // Click the first "Submit Proof" or "Apply" button on a campaign card
-      const submitButton = page.getByRole("button", { name: /Submit Proof|Apply|Earn/i }).first();
-      if (await submitButton.isVisible({ timeout: 5000 })) {
-        await submitButton.click();
+      const modal = page.getByRole("dialog", { name: /Submit proof/i });
+      await expect(modal).toBeVisible({ timeout: 5000 });
+      await expect(modal.getByLabel(/Proof URL/i)).toBeVisible();
+      await expect(modal.getByLabel(/Action you completed/i)).toBeVisible();
 
-        // Submission modal should appear
-        await expect(
-          page.getByRole("dialog", { name: /Submit proof/i })
-        ).toBeVisible({ timeout: 5000 });
-
-        // Modal should have proof URL input
-        await expect(
-          page.getByLabel(/Proof URL/i)
-        ).toBeVisible();
-
-        // Close the modal
-        await page.getByRole("button", { name: /Close modal/i }).click();
-        await expect(
-          page.getByRole("dialog", { name: /Submit proof/i })
-        ).not.toBeVisible();
-      }
+      await page.getByRole("button", { name: /Close modal/i }).click();
+      await expect(modal).not.toBeVisible();
     });
 
-    test("submission modal validates proof URL is required", async ({ page }) => {
-      await loginAsInfluencer(page);
-      await page.getByText("Discover").first().click();
+    test("submission modal validates proof URL is required", async ({ page, request }) => {
+      const campaignId = await openDiscoverWithLiveCampaign(page, request);
+
+      await page.locator(`[data-campaign-id="${campaignId}"]`).getByRole("button", { name: "Apply" }).click();
+      await page.getByRole("dialog", { name: /Submit proof/i }).getByRole("button", { name: "Submit Proof" }).click();
 
       await expect(
-        page.getByRole("heading", { name: /Discover Campaigns/i })
-      ).toBeVisible({ timeout: 10000 });
-
-      const submitButton = page.getByRole("button", { name: /Submit Proof|Apply|Earn/i }).first();
-      if (await submitButton.isVisible({ timeout: 5000 })) {
-        await submitButton.click();
-
-        // Try submitting without a proof URL
-        const modalSubmit = page.getByRole("button", { name: /Submit$/i }).first();
-        if (await modalSubmit.isVisible({ timeout: 3000 })) {
-          await modalSubmit.click();
-
-          // Should show validation error
-          await expect(
-            page.getByText(/Please provide a proof URL/i)
-          ).toBeVisible();
-        }
-      }
+        page.getByText(/Please provide a proof URL/i)
+      ).toBeVisible();
     });
   });
 
