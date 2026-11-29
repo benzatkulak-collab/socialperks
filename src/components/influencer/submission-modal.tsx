@@ -2,7 +2,7 @@
 
 import React, { useState, useCallback } from "react";
 import { Button } from "@/components/ui/button";
-import type { MarketplaceCampaign } from "@/components/influencer/marketplace-utils";
+import { type MarketplaceCampaign, perkLabel } from "@/components/influencer/marketplace-utils";
 
 export function SubmissionModal({
   campaign,
@@ -10,9 +10,11 @@ export function SubmissionModal({
   onClose,
 }: {
   campaign: MarketplaceCampaign;
-  onSubmit: (proofUrl: string, proofType: string, notes: string) => void;
+  /** `actionId` is the campaign action the influencer says the proof is for. */
+  onSubmit: (proofUrl: string, proofType: string, notes: string, actionId: string) => void;
   onClose: () => void;
 }) {
+  const [actionId, setActionId] = useState(campaign.actionId);
   const [proofUrl, setProofUrl] = useState("");
   const [proofType, setProofType] = useState("url");
   const [notes, setNotes] = useState("");
@@ -23,8 +25,14 @@ export function SubmissionModal({
       setError("Please provide a proof URL.");
       return;
     }
-    onSubmit(proofUrl, proofType, notes);
-  }, [proofUrl, proofType, notes, onSubmit]);
+    onSubmit(proofUrl, proofType, notes, actionId);
+  }, [proofUrl, proofType, notes, actionId, onSubmit]);
+
+  const handleActionChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
+    setActionId(e.target.value);
+  }, []);
+
+  const chosen = campaign.actions.find((a) => a.id === actionId) ?? campaign.actions[0];
 
   const handleProofUrlChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     setProofUrl(e.target.value);
@@ -52,25 +60,38 @@ export function SubmissionModal({
         </button>
         <h2 className="text-lg font-bold text-brand-text mb-1">Submit Proof</h2>
         <p className="text-xs text-brand-dim mb-4">
-          {campaign.platformIcon} {campaign.campaignName}
+          {chosen.platformIcon} {campaign.campaignName}
+          {campaign.businessName && <> &middot; {campaign.businessName}</>}
         </p>
 
         <div className="bg-brand-elevated/50 rounded-lg p-3 mb-4">
-          <div className="text-xs text-brand-muted mb-1">Requirements</div>
-          <div className="text-xs text-brand-text">
-            {campaign.description}
+          <div className="text-xs text-brand-muted mb-1">
+            {campaign.actions.length > 1 ? "Complete one of these actions" : "Complete this action"}
           </div>
-          <div className="flex gap-2 mt-2">
-            {campaign.actionsRequired.map((a) => (
-              <span key={a} className="px-2 py-0.5 rounded bg-brand-cyan/10 text-brand-cyan text-3xs font-semibold">{a}</span>
+          <div className="flex gap-2 flex-wrap">
+            {campaign.actions.map((a) => (
+              <span key={a.id} className="px-2 py-0.5 rounded bg-brand-cyan/10 text-brand-cyan text-3xs font-semibold">{a.label}</span>
             ))}
           </div>
           <div className="text-xs text-brand-green mt-2 font-semibold">
-            Perk: {campaign.perkValue}{campaign.perkType === "pct" ? "% off" : " dollars"}
+            Perk: {perkLabel(campaign)}
           </div>
         </div>
 
         <div className="space-y-3 mb-4">
+          <div>
+            <label htmlFor="proof-action" className="block text-xs font-semibold text-brand-dim mb-1">Action you completed</label>
+            <select
+              id="proof-action"
+              value={actionId}
+              onChange={handleActionChange}
+              className="w-full px-3 py-2 rounded-md border border-brand-border bg-brand-bg text-brand-text text-sm font-body outline-none focus:border-brand-cyan/50 focus:ring-2 focus:ring-brand-cyan/40 cursor-pointer appearance-none"
+            >
+              {campaign.actions.map((a) => (
+                <option key={a.id} value={a.id}>{a.label}</option>
+              ))}
+            </select>
+          </div>
           <div>
             <label htmlFor="proof-url" className="block text-xs font-semibold text-brand-dim mb-1">Proof URL</label>
             <input
