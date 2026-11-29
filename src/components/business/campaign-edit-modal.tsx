@@ -27,7 +27,8 @@ interface ActiveCampaign {
 
 export interface CampaignEditModalProps {
   campaign: ActiveCampaign;
-  onSave: () => void;
+  /** Called as the modal closes after a save, with the campaign as the server saved it (null if its answer had none). */
+  onSave: (savedCampaign: unknown) => void;
   onClose: () => void;
 }
 
@@ -79,12 +80,23 @@ export function CampaignEditModal({
     try {
       const payload: Record<string, unknown> = {
         campaignId: campaign.id,
-        name: name.trim(),
-        description: description.trim(),
-        guidelines: guidelines.trim(),
         discountValue: dv,
         discountType,
       };
+      // These three can open with values that are not the saved ones: the
+      // portal shows a placeholder name for a campaign with none, and no route
+      // sends a campaign's description or guidelines, so they open empty.
+      // Send each only when the owner changed it: the server keeps a field
+      // that a save leaves out.
+      if (name.trim() !== campaign.name.trim()) {
+        payload.name = name.trim();
+      }
+      if (description.trim() !== (campaign.description ?? "").trim()) {
+        payload.description = description.trim();
+      }
+      if (guidelines.trim() !== (campaign.guidelines ?? "").trim()) {
+        payload.guidelines = guidelines.trim();
+      }
 
       if (maxCompletions.trim()) {
         const mc = parseInt(maxCompletions.trim(), 10);
@@ -117,9 +129,10 @@ export function CampaignEditModal({
         return;
       }
 
+      const answer = await res.json().catch(() => null);
       setSuccess(true);
       setTimeout(() => {
-        onSave();
+        onSave(answer?.data?.campaign ?? null);
       }, 600);
     } catch {
       setError("Network error. Please try again.");
@@ -128,6 +141,9 @@ export function CampaignEditModal({
     }
   }, [
     campaign.id,
+    campaign.name,
+    campaign.description,
+    campaign.guidelines,
     name,
     description,
     guidelines,
