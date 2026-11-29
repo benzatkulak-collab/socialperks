@@ -15,10 +15,11 @@
  * here are made up.
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeAll } from "vitest";
 import { NextRequest } from "next/server";
 import { GET } from "../route";
 import { signJWT } from "@/lib/auth";
+import { createApiKey } from "@/lib/auth/api-keys";
 
 const BUSINESS_QUERIES = ["similar_businesses", "overlapping_audiences", "cross_promotions"] as const;
 
@@ -55,6 +56,38 @@ async function graph(query: string, who: Caller) {
   );
   return { status: res.status, json: await res.json() };
 }
+
+/** The same request made with business b1's read-only API key. */
+async function graphWithB1Key(query: string) {
+  ipCounter += 1;
+  const res = await GET(
+    new NextRequest(`http://localhost/api/v1/graph?${query}`, {
+      headers: {
+        "x-api-key": b1Key,
+        "x-nf-client-connection-ip": `10.8.1.${ipCounter}`,
+      },
+    }),
+  );
+  return { status: res.status, json: await res.json() };
+}
+
+let b1Key: string;
+beforeAll(() => {
+  b1Key = createApiKey({ businessId: "b1", agentName: "graph-access-agent-b1", permissions: ["read"] }).plaintext;
+});
+
+describe("GET /api/v1/graph — a business's API key", () => {
+  it.each(BUSINESS_QUERIES)("is refused %s about another business", async (type) => {
+    const { status, json } = await graphWithB1Key(`type=${type}&businessId=b2`);
+    expect(status).toBe(403);
+    expect(json.success).toBe(false);
+  });
+
+  it.each(BUSINESS_QUERIES)("is answered %s about its own business", async (type) => {
+    const { status } = await graphWithB1Key(`type=${type}&businessId=b1`);
+    expect(status).toBe(200);
+  });
+});
 
 describe("GET /api/v1/graph — a business", () => {
   it.each(BUSINESS_QUERIES)("is refused %s about another business", async (type) => {

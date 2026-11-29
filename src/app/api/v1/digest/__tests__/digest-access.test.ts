@@ -9,6 +9,10 @@
  *                       founder only. (The weekly cron does not use this
  *                       route; it calls sendWeeklyDigests directly.)
  *
+ * The founder is an admin login with no business. An admin login that
+ * belongs to a business counts as that business, as in the events, review and
+ * graph routes.
+ *
  * All ids, names and addresses here are made up.
  */
 
@@ -88,6 +92,13 @@ describe("GET /api/v1/digest", () => {
     const res = await GET(req("GET", path, token("usr_admin_root", "admin", null)));
     expect(res.status).toBe(200);
   });
+
+  it("treats an admin login that belongs to a business as that business", async () => {
+    const other = await GET(req("GET", path, token("usr_test_admin_a", "admin", BIZ_A)));
+    expect(other.status).toBe(403);
+    const own = await GET(req("GET", path, token("usr_test_admin_b", "admin", BIZ_B)));
+    expect(own.status).toBe(200);
+  });
 });
 
 describe("POST /api/v1/digest", () => {
@@ -107,6 +118,12 @@ describe("POST /api/v1/digest", () => {
 
   it("refuses an account with no business and sends nothing", async () => {
     const res = await POST(req("POST", "/api/v1/digest", token("usr_test_influencer", "influencer", null), body));
+    expect(res.status).toBe(403);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("refuses an admin login that belongs to a business and sends nothing", async () => {
+    const res = await POST(req("POST", "/api/v1/digest", token("usr_test_admin_a", "admin", BIZ_A), body));
     expect(res.status).toBe(403);
     expect(send).not.toHaveBeenCalled();
   });
