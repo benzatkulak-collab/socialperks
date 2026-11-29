@@ -80,11 +80,18 @@ export function CampaignEditModal({
       const payload: Record<string, unknown> = {
         campaignId: campaign.id,
         name: name.trim(),
-        description: description.trim(),
-        guidelines: guidelines.trim(),
         discountValue: dv,
         discountType,
       };
+      // No route sends a campaign's saved description or guidelines, so they
+      // open empty here. Send each only when the owner changed it: the server
+      // keeps a field that a save leaves out.
+      if (description.trim() !== (campaign.description ?? "").trim()) {
+        payload.description = description.trim();
+      }
+      if (guidelines.trim() !== (campaign.guidelines ?? "").trim()) {
+        payload.guidelines = guidelines.trim();
+      }
 
       if (maxCompletions.trim()) {
         const mc = parseInt(maxCompletions.trim(), 10);
@@ -128,6 +135,8 @@ export function CampaignEditModal({
     }
   }, [
     campaign.id,
+    campaign.description,
+    campaign.guidelines,
     name,
     description,
     guidelines,

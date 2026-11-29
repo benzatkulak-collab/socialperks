@@ -35,6 +35,8 @@ interface ActiveCampaign {
   rewardValue: string;
   status: "active" | "paused" | "ended";
   completions: number;
+  /** The most completions allowed: null for no limit. The edit modal starts from it. */
+  maxCompletions: number | null;
   createdAt: string;
 }
 
@@ -209,7 +211,7 @@ export function BusinessPortal({ biz, data, save, onLogout }: BusinessPortalProp
       const rows: Array<{
         id: string;
         state: string;
-        completions?: { current: number };
+        completions?: { current: number; max: number | null };
         budget?: { allocated: number; type: string };
         expiry?: { launchedAt: string };
         transitions?: Array<{ to: string; reason: string }>;
@@ -246,6 +248,7 @@ export function BusinessPortal({ biz, data, save, onLogout }: BusinessPortalProp
           rewardValue,
           status,
           completions: c.completions?.current ?? 0,
+          maxCompletions: c.completions?.max ?? null,
           createdAt: (c.expiry?.launchedAt ?? new Date().toISOString()).slice(0, 10),
         };
       });
@@ -410,6 +413,8 @@ export function BusinessPortal({ biz, data, save, onLogout }: BusinessPortalProp
       rewardValue: rewardType === "free" ? "Free item" : `${rewardValue}${rewardType === "pct" ? "%" : "$"} off`,
       status: "active",
       completions: 0,
+      // The launch above sends no limit.
+      maxCompletions: null,
       createdAt: new Date().toISOString().slice(0, 10),
     };
 

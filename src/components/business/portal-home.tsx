@@ -21,6 +21,8 @@ interface ActiveCampaign {
   rewardValue: string;
   status: "active" | "paused" | "ended";
   completions: number;
+  /** The most completions allowed: null for no limit. Passed on to the edit modal. */
+  maxCompletions: number | null;
   createdAt: string;
 }
 
