@@ -441,7 +441,7 @@ function buildSpec() {
           tags: ["Submissions"],
           summary: "Approve or reject a submission",
           description:
-            "Approve releases the perk and closes the submission. An optional reason (up to 500 chars) is saved with the decision and shown to the customer in the rejection email. Owner business or API key with review.submissions scope, or the founder (an admin account with no business of its own) for any business.",
+            "Approve releases the perk and closes the submission. An optional reason (up to 1,000 characters) is saved with the decision and shown to the customer in the rejection email. Owner business or API key with review.submissions scope, or the founder (an admin account with no business of its own) for any business.",
           security: [{ BearerAuth: [] }, { ApiKey: [] }],
           requestBody: {
             required: true,
@@ -453,7 +453,7 @@ function buildSpec() {
                   properties: {
                     submissionId: { type: "string" },
                     decision: { type: "string", enum: ["approve", "reject"] },
-                    reason: { type: "string", maxLength: 500 },
+                    reason: { type: "string", maxLength: 1000 },
                   },
                 },
               },

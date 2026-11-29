@@ -1,8 +1,9 @@
 /**
  * GET /api/og/influencer?name=...&followers=...&earnings=...
  *
- * Dynamic OG card (PNG) for an influencer profile. The "I made $X" surface —
- * the primary status / share trigger for creators.
+ * Dynamic OG card (PNG) for an influencer profile. `earnings` is the profile's
+ * earning potential (an illustrative estimate, see /i/[slug]), so the card
+ * shows it as potential, never as money the creator has made.
  */
 
 import type { NextRequest } from "next/server";
@@ -23,7 +24,7 @@ export async function GET(req: NextRequest) {
     eyebrow: tier ? `${tier} Creator` : "On Social Perks",
     title: name,
     subtitle: earnings
-      ? `made $${earnings} posting for local businesses · last 90 days`
+      ? `earning potential ~$${earnings} posting for local businesses · illustrative estimate`
       : "earns from local businesses through verified posts.",
     stat: followers ? `${followers} FOLLOWERS` : undefined,
     footer: "SOCIAL PERKS · GET PAID TO POST",

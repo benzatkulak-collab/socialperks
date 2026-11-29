@@ -66,7 +66,7 @@ That is the whole loop. Social Perks packages it — the templates, the complian
     description: "Instagram Reels are valued at $4.00 per completion in our pricing oracle. But that's an average. Here's how the value actually breaks down by who's posting and who they're reaching.",
     publishedAt: "2026-05-05",
     industry: "coffee-shops",
-    body: `In our pricing oracle, an Instagram Reel is valued at $4.00 per completion. That's the headline number. Run it through the model for a specific business and creator and it ranges from roughly $0.80 to about $48 — a wide spread driven by three multipliers.
+    body: `In our pricing oracle, an Instagram Reel is valued at $4.00 per completion. That's the headline number. Adjust it for a specific creator and it ranges from roughly $0.80 to about $48 — a wide spread driven by three multipliers. The oracle itself prices by action, platform and business type; the creator multipliers are this post's model, not the product's.
 
 The scenarios below are illustrative worked examples of that model, not measured performance. Here's the breakdown.
 

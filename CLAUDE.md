@@ -147,8 +147,9 @@ src/
 ### Follower Bonus Tiers (defined, not applied)
 - Anyone (0-499): base perk
 - 500+: +5%  |  2K+: +10%  |  10K+: +15%  |  50K+: +25%
-- `FOLLOWER_TIERS` and `calculatePerkValue` support these, but no campaign stores a tier setting and nothing collects a customer's follower count, so every approval earns the base perk (`src/app/api/v1/submissions/review/route.ts`). The strategy doc puts OAuth account linking before any follower-tier bonus (`docs/strategy/agent-marketplace-vision.md`, §9.4).
-- No public page may promise them: `src/lib/__tests__/follower-tier-claims.test.ts` fails if one does. Building them changes that test in the same PR.
+- `FOLLOWER_TIERS` and `calculatePerkValue` support these, but no campaign stores a tier setting and no approval passes a follower count to `calculatePerkValue`, so every approval earns the base perk (`src/app/api/v1/submissions/review/route.ts`). Influencer profiles do store a self-reported follower count; nothing prices a perk from it. The strategy doc puts OAuth account linking before any follower-tier bonus (`docs/strategy/agent-marketplace-vision.md`, §9.4).
+- No content may promise them: `src/lib/__tests__/follower-tier-claims.test.ts` scans the answers, blog, glossary, FAQ, guides, playbooks, comparisons, vs pages and best-of lists, and fails on wording that claims a follower-tier bonus. It does not scan copy written inside page components. Building the bonuses changes that test in the same PR.
+- Sharing a campaign earns nothing extra either: the campaign page's share panel (`src/components/campaign/share-campaign.tsx`) asks for a share and promises no bigger perk.
 
 ### FTC Compliance
 Auto-injected per platform. Cannot be disabled.

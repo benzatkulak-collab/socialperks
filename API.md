@@ -156,7 +156,6 @@ Always returns success (prevents email enumeration).
   "guidelines": "Include our branded hashtag",
   "maxCompletions": 50,
   "expiresInDays": 30,
-  "useTiers": true,
   "tags": ["food", "local"],
   "budgetCap": 500
 }
@@ -233,14 +232,11 @@ Required: `campaignId`, `userId`, `actionId`, `proofUrl`, `proofType` (screensho
 ```json
 {
   "submissionId": "sub_789",
-  "reviewerId": "biz_123",
   "decision": "approve",
-  "note": "Great content!",
-  "campaign": { "businessId": "biz_123", "discountValue": 15, "discountType": "pct", "expiresInDays": 30 },
-  "followerCount": 5000
+  "note": "Great content!"
 }
 ```
-Required: `submissionId`, `reviewerId`, `decision` (approve/reject). Include `campaign` object when approving for automatic perk calculation and award.
+Required: `submissionId`, `decision` (approve/reject). `note` (or `reason`) is optional, up to 1,000 characters. The reviewer is the signed-in caller. The perk is priced and awarded from the campaign the server holds: every approval earns the campaign's base perk, and a `campaign`, `followerCount` or `reviewerId` in the body is ignored.
 
 ---
 
