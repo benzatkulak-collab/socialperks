@@ -127,7 +127,7 @@ function gate(): { opened: Promise<void>; open: () => void } {
   return { opened, open };
 }
 
-/** Long enough for a request to get as far as it can while the keys load. */
+/** Long enough for a request to get as far as it can while its key is read. */
 const pause = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let ip = 0;
