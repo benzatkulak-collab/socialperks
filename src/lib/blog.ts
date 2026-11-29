@@ -114,7 +114,7 @@ When pricing your perk, don't use the headline $4. Use the multipliers:
   - 10K+: +15%
   - 50K+: +25%
 
-That's the formula our follower-tier perk multiplier uses. It's deliberately conservative — better to slightly under-pay the macro and slightly over-pay the friend than to optimize for the rare big account at the expense of the loyal small one.
+Social Perks doesn't apply these per customer: every customer in a campaign gets the same perk. Use them to set that one perk for the customers you usually see. The scale is deliberately conservative — better to slightly under-pay the macro and slightly over-pay the friend than to optimize for the rare big account at the expense of the loyal small one.
 
 The "loyal small" customer is the actual moat. Treat them well.`,
   },

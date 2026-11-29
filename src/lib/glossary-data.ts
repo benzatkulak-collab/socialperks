@@ -178,7 +178,7 @@ export const GLOSSARY_ENTRIES: GlossaryEntry[] = [
   ),
   entry(
     "Follower tier",
-    "Social Perks' classification of influencers by follower count: micro (1K-10K), mid (10K-100K), macro (100K-1M), mega (1M+). Different tiers get different perk multipliers in incentivized campaigns: anyone (0-499) gets the base perk; 500+ gets 5% more; 2K+ gets 10%; 10K+ gets 15%; 50K+ gets 25%. The multipliers reflect the audience reach difference.",
+    "Social Perks' classification of influencers by follower count: micro (1K-10K), mid (10K-100K), macro (100K-1M), mega (1M+). The tier labels creator profiles and the leaderboard. It doesn't change the perk: every customer in a campaign gets the same one.",
     { category: "marketing", related: ["influencer"] }
   ),
   entry(

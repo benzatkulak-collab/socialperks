@@ -4,7 +4,6 @@ import { useMemo } from "react";
 import {
   findAction,
   ACTION_CATEGORIES,
-  FOLLOWER_TIERS,
   TIER_META,
 } from "@/lib/platforms";
 import type { CampaignTier, DiscountType } from "@/lib/types";
@@ -203,34 +202,6 @@ export function CampaignCard({
                 </div>
               );
             })}
-          </div>
-
-          {/* Follower Tiers */}
-          <div className="text-3xs font-bold text-brand-amber font-mono mb-2">
-            FOLLOWER BONUS TIERS
-          </div>
-          <div className="flex gap-2 flex-wrap mb-4">
-            {FOLLOWER_TIERS.map((tier) => (
-              <div
-                key={tier.label}
-                className="px-3 py-2 rounded-md border text-center min-w-[85px]"
-                style={{
-                  borderColor: tier.color + "20",
-                  backgroundColor: tier.color + "06",
-                }}
-              >
-                <div
-                  className="text-3xs font-bold font-mono"
-                  style={{ color: tier.color }}
-                >
-                  {tier.label}
-                </div>
-                <div className="text-base font-extrabold text-brand-green mt-0.5 font-mono">
-                  {campaign.discountValue + tier.bonus}
-                  {campaign.discountType === "pct" ? "%" : "$"}
-                </div>
-              </div>
-            ))}
           </div>
 
           {/* FTC Note */}

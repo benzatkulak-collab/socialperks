@@ -144,9 +144,11 @@ src/
 - Premium (pink) — high-effort, high-reward
 - Starter (gray) — low-effort entry
 
-### Follower Bonus Tiers
+### Follower Bonus Tiers (defined, not applied)
 - Anyone (0-499): base perk
 - 500+: +5%  |  2K+: +10%  |  10K+: +15%  |  50K+: +25%
+- `FOLLOWER_TIERS` and `calculatePerkValue` support these, but no campaign stores a tier setting and nothing collects a customer's follower count, so every approval earns the base perk (`src/app/api/v1/submissions/review/route.ts`). The strategy doc puts OAuth account linking before any follower-tier bonus (`docs/strategy/agent-marketplace-vision.md`, §9.4).
+- No public page may promise them: `src/lib/__tests__/follower-tier-claims.test.ts` fails if one does. Building them changes that test in the same PR.
 
 ### FTC Compliance
 Auto-injected per platform. Cannot be disabled.

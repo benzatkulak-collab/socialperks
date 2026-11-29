@@ -221,12 +221,12 @@ export const ANSWERS: AnswerPage[] = [
     shortAnswer:
       "10–20% off is the sweet spot for most small businesses. Match the discount to the effort: 10% for a story tag, 20% for a feed photo, 25–30% for a reel.",
     longAnswer:
-      "The right discount has two inputs: how much effort the post requires and how much margin you can give back without breaking unit economics.\n\nEffort scale (from least to most):\n• Story tag (1-tap, disappears in 24h): ~10% off\n• Story location sticker + tag: ~10–12% off\n• Feed photo with mention: 15–20% off\n• Carousel post (2–10 images): 20% off\n• Reel (short video): 25–30% off\n• Live mention or collab post: 30%+\n\nMargin guardrails: if your gross margin on the average ticket is 60%, a 20% discount eats one-third of your margin. That's fine — the customer is delivering marketing worth 5–10x the discount value if their followers convert at typical rates. If your margin is 30% (common for retail), keep discounts at 10–15% or offer a free low-COGS add-on instead (a side, a sample, a drink upgrade).\n\nWhy not free? A free item often outperforms a percentage discount because the perceived value is higher than the COGS. A \"free latte for an Instagram story\" at a coffee shop costs you $0.50–$1 in materials but feels like a $5–$6 gift. That asymmetry is the highest-ROI offer structure for most independent retailers.\n\nFollower-tier bonuses: a customer with 10K followers delivers far more reach than one with 200. Reward accordingly — Social Perks uses tiered bonuses (Anyone, 500+, 2K+, 10K+, 50K+) so a single campaign can give the right discount to each customer automatically.\n\nWhat to avoid: discounts so deep they attract one-time hunters (35%+ tends to flip the dynamic). And percentage-off on a low-ticket item often nets less revenue than a free upsell.",
+      "The right discount has two inputs: how much effort the post requires and how much margin you can give back without breaking unit economics.\n\nEffort scale (from least to most):\n• Story tag (1-tap, disappears in 24h): ~10% off\n• Story location sticker + tag: ~10–12% off\n• Feed photo with mention: 15–20% off\n• Carousel post (2–10 images): 20% off\n• Reel (short video): 25–30% off\n• Live mention or collab post: 30%+\n\nMargin guardrails: if your gross margin on the average ticket is 60%, a 20% discount eats one-third of your margin. That's fine — the customer is delivering marketing worth 5–10x the discount value if their followers convert at typical rates. If your margin is 30% (common for retail), keep discounts at 10–15% or offer a free low-COGS add-on instead (a side, a sample, a drink upgrade).\n\nWhy not free? A free item often outperforms a percentage discount because the perceived value is higher than the COGS. A \"free latte for an Instagram story\" at a coffee shop costs you $0.50–$1 in materials but feels like a $5–$6 gift. That asymmetry is the highest-ROI offer structure for most independent retailers.\n\nFollower count: a customer with 10K followers reaches far more people than one with 200, but Social Perks gives every customer in a campaign the same perk. Set it for the customers you usually see, not the rare big account.\n\nWhat to avoid: discounts so deep they attract one-time hunters (35%+ tends to flip the dynamic). And percentage-off on a low-ticket item often nets less revenue than a free upsell.",
     keyPoints: [
       "Story tag: 10% — Feed photo: 15–20% — Reel: 25–30%",
       "Don't exceed 1/3 of your gross margin",
       "Free add-on often outperforms percentage discount (higher perceived value)",
-      "Use follower-tier bonuses to reward higher-reach customers more",
+      "Set one perk for the customers you usually see, not the rare big account",
       "Avoid 35%+ discounts — attract one-time hunters not loyal customers",
     ],
     category: "pricing",
@@ -1313,7 +1313,7 @@ export const CATEGORY_META: Record<AnswerCategory, { label: string; description:
   },
   pricing: {
     label: "Pricing & perks",
-    description: "How much to offer, what kind of perk, and follower-tier strategy.",
+    description: "How much to offer and what kind of perk.",
   },
   tactics: {
     label: "Tactics & how-to",
