@@ -68,7 +68,7 @@ The MCP server exposes **10 tools** today:
 | `searchInfluencers` | none | free | Find influencers by platform / follower count |
 | `listCampaigns` | api-key | free | Caller's campaigns |
 | `createCampaign` | api-key | plan: campaigns | Launch a new campaign |
-| `submitProof` | api-key | plan: submissions | Submit content proof for a campaign action |
+| `submitProof` | api-key | plan: submissions | Submit a customer's proof for one of your campaigns (`customerEmail` names the customer) |
 | `reviewSubmission` | api-key | free | Approve or reject a submission |
 | `listSubmissions` | api-key | free | Paginate the review queue |
 | `getCampaignStats` | api-key | free | Outcome reporting for a campaign |
@@ -133,7 +133,7 @@ Response shape: `{ "success": true, "data": <payload> }` or
 | `POST /api/v1/ai/quick-start` | bearer | One-shot: give me a campaign for this business |
 | `POST /api/v1/ai/campaign-agent` | bearer | Full marketing plan with budget + tactics |
 | `POST /api/v1/campaigns` | api-key/bearer | Create + launch a campaign |
-| `POST /api/v1/submissions` | api-key/bearer | Submit proof |
+| `POST /api/v1/submissions` | api-key/bearer | Submit proof (with an API key, for the customer `customerEmail` names) |
 | `POST /api/v1/submissions/review` | api-key/bearer | Approve / reject |
 | `POST /api/v1/agent-auth/token` | code | Exchange OAuth code for API key |
 | `GET /api/v1/agent-activity` | bearer | Per-agent activity rollup (for dashboard) |
@@ -193,6 +193,19 @@ authorization-code flow:
 
 5. **Use the key** as `x-api-key: sp_live_...` or `Authorization:
    Bearer sp_live_...` on every subsequent call.
+
+**If a call answers `503 SERVICE_UNAVAILABLE` with `Retry-After`,** the
+server could not check your key yet (it was still loading its keys, or
+could not reach its database). Retry after that many seconds and keep the
+key: it was not rejected. A `401` means the key is invalid, expired or
+revoked.
+
+**Submitting proof with an API key:** an API key belongs to a business,
+and submits proof for that business's customers. Name the customer with
+`customerEmail` (`submitProof`, `POST /api/v1/submissions`). The
+submission and its perk are that customer's, and the approval email with
+the link to the perk goes to that address. Only your business's active
+campaigns, and the actions each one accepts, take submissions.
 
 **Valid scopes:**
 `read.campaigns`, `read.submissions`, `read.analytics`,

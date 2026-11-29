@@ -17,7 +17,9 @@ Every response includes `X-Request-Id` and `X-Response-Time` headers.
 All authenticated endpoints accept one of:
 - **Bearer token**: `Authorization: Bearer <token>` (session token from login)
 - **JWT cookie**: `sp-access-token` httpOnly cookie (set automatically on login)
-- **API key**: `Authorization: Bearer sk_...` (for programmatic access)
+- **API key**: `x-api-key: sp_live_...`, or `Authorization: Bearer sp_live_...` (for programmatic access)
+
+A request whose API key cannot be checked yet (the server is still loading its keys, or cannot reach its database) gets `503 SERVICE_UNAVAILABLE` with `Retry-After`. Retry after that many seconds: the key was not rejected. A `401` means the key itself is invalid, expired or revoked.
 
 Rate limit tiers:
 | Tier | Requests | Window | Used by |
@@ -204,21 +206,25 @@ Required: `businessId`, `name`, `actions`, `discountValue`, `discountType` (pct/
 
 | Field | Value |
 |-------|-------|
-| Auth | Bearer token |
+| Auth | Bearer token or API key |
 | Rate limit | standard |
 
 **Body:**
 ```json
 {
   "campaignId": "abc123",
-  "userId": "usr_456",
   "actionId": "ig_rl",
   "proofUrl": "https://instagram.com/reel/...",
   "proofType": "url",
+  "customerEmail": "customer@example.com",
   "metadata": { "platformId": "ig", "caption": "..." }
 }
 ```
-Required: `campaignId`, `userId`, `actionId`, `proofUrl`, `proofType` (screenshot/url/video/api_verified). `userId` must match authenticated user.
+Required: `campaignId`, `actionId`, `proofUrl`, `proofType` (screenshot/url/video/api_verified). Any `userId` in the body is ignored.
+
+Whose submission it is:
+- **A signed-in account** submits its own proof. `customerEmail` is ignored.
+- **An API key** submits a customer's proof, and `customerEmail` is required. The submission and its perk belong to that customer, under the same customer id the public campaign page (`/c`) gives that address. When the business approves, the approval email with the link to the perk goes to that address, never to an address in `metadata`. The campaign must be an active campaign of the key's business, and the action one it accepts. Errors: `400 CUSTOMER_EMAIL_REQUIRED`, `400 INVALID_CUSTOMER_EMAIL`, `403 TENANT_ACCESS_DENIED` (another business's campaign, or none), `409 CAMPAIGN_NOT_ACTIVE`, `400 ACTION_NOT_ALLOWED`.
 
 **Response (201):** Submission object with optional `fraudScore`, `compliance`, and `aiReview` fields.
 
@@ -337,7 +343,7 @@ Required: `submissionId`, `campaignId`, `userId`, `platformId`, `actionId`, `pro
   "goals": ["reviews", "social-reach"]
 }
 ```
-Required: `businessId`, `name`, `type`.
+Required: `businessId`, `name`, `type`. `businessId` must be the caller's own business: an account with no business gets `403 FORBIDDEN`.
 
 **Response:** Full MarketingPlan with 3-5 campaign recommendations, competitive insights, ROI projections, and phased implementation timeline.
 
@@ -832,7 +838,7 @@ Signs in the way other routes do: the `sp-access-token` cookie (all a browser ha
 
 Returns `text/event-stream`: a `connected` event, then the caller's events, then a `heartbeat` every 30 s. The events are `submission.created`, `submission.approved`, `submission.rejected`, `campaign.created`, `campaign.updated`, `campaign.paused`, `campaign.resumed` and `campaign.ended`, each for the caller's own business; the founder also receives `user.created`. Every event is named (`event: <type>`), so listen with `addEventListener(type)`, not `onmessage`. A stream ends when the credential that opened it expires, and after 15 minutes at most; check `HEAD` again before reconnecting.
 
-Other answers: `204 No Content` when this server streams nothing (`REALTIME_EVENTS`, off in production unless set to `on`) or the account can receive no events (an account with no business); `401` not signed in; `403` another business's events.
+Other answers: `204 No Content` when this server streams nothing (`REALTIME_EVENTS`, off in production unless set to `on`) or the account can receive no events (an account with no business); `401` not signed in; `503` with `Retry-After` when an API key could not be checked yet; `403` another business's events.
 
 ### `HEAD /api/v1/events` -- can this caller stream?
 
@@ -917,10 +923,16 @@ Returns 404 in production. Returns demo businesses, influencers, and stats in de
 | FORBIDDEN | 403 | Not authorized for this resource |
 | NOT_FOUND | 404 | Resource not found |
 | EMAIL_EXISTS | 409 | Account already exists |
-| DUPLICATE_SUBMISSION | 409 | Submission already exists |
+| DUPLICATE_SUBMISSION | 400 | A pending or approved submission already exists for this submitter, campaign and action |
+| CUSTOMER_EMAIL_REQUIRED | 400 | An API key's submission names no customer |
+| INVALID_CUSTOMER_EMAIL | 400 | `customerEmail` is not an email address |
+| TENANT_ACCESS_DENIED | 403 | The resource belongs to another business |
+| CAMPAIGN_NOT_ACTIVE | 409 | The campaign is not accepting submissions |
+| ACTION_NOT_ALLOWED | 400 | The campaign does not accept this action |
 | ALREADY_REVIEWED | 409 | Submission already reviewed |
 | INVALID_STATE_TRANSITION | 409 | Trade/campaign state transition not allowed |
 | RATE_LIMIT_EXCEEDED | 429 | Too many requests |
+| SERVICE_UNAVAILABLE | 503 | The request's API key cannot be checked yet. Retry after `Retry-After` seconds; the key was not rejected |
 | LEGAL_COMPLIANCE_VIOLATION | 400 | Campaign contains non-incentivizable actions |
 
 ---
