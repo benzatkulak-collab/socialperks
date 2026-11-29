@@ -27,7 +27,7 @@ const SCOPE_DESCRIPTIONS: Record<string, string> = {
   "read.analytics": "View campaign performance metrics",
   "write.campaigns": "Create and launch new campaigns",
   "write.submissions": "Submit proofs on behalf of customers",
-  "review.submissions": "Approve or reject submissions",
+  "review.submissions": "Approve or reject submissions, which releases perks",
 };
 
 export default async function AuthorizePage({ searchParams }: PageProps) {

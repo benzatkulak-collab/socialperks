@@ -459,7 +459,7 @@ const TOOLS: Tool[] = [
   {
     name: "reviewSubmission",
     description:
-      "Approve or reject a submission. Approving releases the perk; a rejection may carry a reason, which the customer sees. Use this when the business chooses manual review over auto-verification.",
+      "Approve or reject a submission. Approving releases the perk; a rejection may carry a reason, which the customer sees. Use this when the business chooses manual review over auto-verification. Needs a key with the review permission (scope review.submissions); write alone is refused with API_KEY_CANNOT_REVIEW.",
     requiresAuth: true,
     // State transition only — no quota consumed. The perk-cost
     // accrues against the campaign's budget, not against the API call.

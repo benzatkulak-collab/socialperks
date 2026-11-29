@@ -1,7 +1,9 @@
 /**
  * An API key's permissions are enforced. The dashboard mints a key with
- * "read" and, only if the owner ticks it, "write"; the agent OAuth flow maps
- * read.* scopes to "read" and the rest to "write". A key without "write" (or
+ * "read" and, only if the owner ticks them, "write" and "review"; the agent
+ * OAuth flow maps read.* scopes to "read", write.* to "write" and
+ * review.submissions to "review" (review-permission.test.ts covers
+ * approving and rejecting, which only "review" allows). A key without "write" (or
  * "admin") may read but not change anything: any request other than GET, HEAD
  * or OPTIONS is refused with 403 API_KEY_READ_ONLY. Before this, permissions
  * were stored and shown but never checked.

@@ -129,11 +129,11 @@ export function consumeAuthorizationCode(code: string): PendingAuthorization | n
  * Mapping to api-keys permissions:
  *   - read.* → "read"
  *   - write.* → "write"
- *   - admin.* → "admin"
+ *   - review.submissions → "review" (approve or reject a submission)
  *
- * Today we collapse to the 3-tier permissions model; the dotted names
- * give us room to introduce per-resource scopes later (campaigns.read
- * vs submissions.read) without churning client code.
+ * The api-keys permissions are coarser than these scopes; the dotted
+ * names give us room to introduce per-resource scopes later
+ * (campaigns.read vs submissions.read) without churning client code.
  */
 export const VALID_SCOPES = [
   "read.campaigns",
@@ -151,16 +151,21 @@ export function isValidScope(s: string): s is Scope {
 }
 
 /**
- * Translate dotted scopes into the api-keys 3-tier permissions model.
- * read.* → "read", everything else → "write" (the api-keys store
- * treats "write" as inclusive of "read"). "admin" is reserved for
- * future use and is not currently obtainable via the agent flow.
+ * Translate dotted scopes into the api-keys permissions. read.* → "read",
+ * write.* → "write" (any key may read, so "write" includes reading), and
+ * review.submissions → "review", which lets the key approve or reject
+ * submissions and nothing else: it grants no "write" (Ben, 2026-11-29). Only
+ * a key with "review" may review, so the consent screen's "Approve or reject
+ * submissions" line is the owner's one way to allow it. "admin" is not
+ * obtainable via the agent flow.
  */
 export function scopesToPermissions(scopes: Scope[]): string[] {
   const permissions = new Set<string>();
   for (const s of scopes) {
     if (s.startsWith("read.")) {
       permissions.add("read");
+    } else if (s === "review.submissions") {
+      permissions.add("review");
     } else {
       permissions.add("write");
     }
