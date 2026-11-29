@@ -82,8 +82,9 @@ export const POST = withTiming(async (req: NextRequest) => {
     }
 
     // Persist the admin override so a force pause/resume/end isn't reverted on
-    // the next cold start (a force-ended abusive campaign must stay ended).
-    void persistLifecycle(updated!);
+    // the next cold start (a force-ended abusive campaign must stay ended), and
+    // so other instances see it. Awaited before answering: see persistLifecycle.
+    await persistLifecycle(updated!);
 
     audit({
       action: "auth.role_changed", // closest existing enum — admin force action on resource

@@ -1,11 +1,14 @@
 import crypto from "crypto";
 import { captureError } from "@/lib/monitoring";
+import { db, InMemoryConnection } from "@/lib/db/connection";
 
 // ══════════════════════════════════════════════════════════════════════════════
 // Social Perks — Custom Auth System
 // Password hashing using Node.js built-in scrypt (no external deps needed).
-// Session management with in-memory store (production: Redis or DB-backed).
+// Session tokens, kept in Postgres, with each instance's copy in memory.
 // ══════════════════════════════════════════════════════════════════════════════
+
+const usingDb = !(db instanceof InMemoryConnection);
 
 // ─── Password Hashing ────────────────────────────────────────────────────────
 
@@ -35,6 +38,11 @@ export function generateSessionToken(): string {
   return crypto.randomBytes(32).toString("hex");
 }
 
+/** A session token is 64 lowercase hex characters (generateSessionToken). */
+export function isSessionToken(token: string): boolean {
+  return /^[0-9a-f]{64}$/.test(token);
+}
+
 // ─── Session Types ───────────────────────────────────────────────────────────
 
 interface Session {
@@ -47,107 +55,301 @@ interface Session {
   expiresAt: number;
 }
 
-// ─── Session Store ───────────────────────────────────────────────────────────
+/** This instance's copy of a session, and when it was last known current. */
+interface HeldSession extends Session {
+  /**
+   * When this instance last knew this session's row to be what the database
+   * holds, in ms since the epoch: when it read the row, or wrote it itself.
+   * Infinity while this instance's own insert of the row is still in flight.
+   */
+  readAt: number;
+}
+
+/** A session as sign-in makes it, before its row is known to be written. */
+export interface NewSession extends Session {
+  /**
+   * Resolves true once the session's row is in the database (at once with no
+   * database configured), false if it could not be written. A session that
+   * was not written has been withdrawn here too, and its token must not be
+   * handed out: no other instance could check it, and this one stops letting
+   * it in once it is re-read.
+   */
+  saved: Promise<boolean>;
+}
+
+/** What signing a session out did. */
+export interface SignedOut {
+  /** A session was ended: this instance held it, or the database deleted its row. */
+  ended: boolean;
+  /**
+   * The database has no row for the token: it confirmed the delete, or there
+   * is no database, or the token could never have had a row. False when the
+   * delete failed or did not answer within SESSIONS_WRITE_TIMEOUT_MS: the
+   * session may still be let in on other instances, and signing out again is
+   * safe.
+   */
+  recorded: boolean;
+}
+
+/** Copy the public fields, so this instance's bookkeeping never leaks out. */
+function publicSession(s: Session): Session {
+  return {
+    token: s.token,
+    userId: s.userId,
+    userRole: s.userRole,
+    businessId: s.businessId,
+    email: s.email,
+    createdAt: s.createdAt,
+    expiresAt: s.expiresAt,
+  };
+}
+
+// ─── How long an answer from the database holds ─────────────────────────────
 
 /**
- * Session store. Two-tier: in-memory cache (synchronous reads — required
- * by every API route's auth check) + Postgres write-through for
- * durability across cold starts.
- *
- * On cold start, the cache is empty. The first request from a user
- * with an existing valid JWT cookie will succeed via JWT verification
- * (no session needed). A session token (sign-in's `token`, sent back as
- * `Authorization: Bearer <token>`) can only be checked once the stored
- * sessions have loaded: a request that carries one waits for the load
- * (waitForCredentials in src/app/api/v1/_shared.ts), and if it still cannot
- * be checked, the route answers 503 with Retry-After rather than 401
- * (sessionNotYetCheckable).
- *
- * The load starts at module load, so reads stay synchronous; a failed load
- * is tried again (ensureSessionsLoaded).
+ * A session this instance read longer ago than this is not trusted: it may
+ * have been signed out since, on another instance. get() does not let its
+ * token in until the row is read again. The same as API keys
+ * (API_KEY_TRUST_MS, src/lib/auth/api-keys.ts): both are long-lived Bearer
+ * credentials an API client holds, and the 15-minute access JWT, which no
+ * sign-out ends, is the loosest bound the platform already has.
+ */
+const SESSION_TRUST_MS = 30_000;
+
+/**
+ * A request carrying a session token reads its row again once the row is
+ * this old: a little before SESSION_TRUST_MS, so the request's own checks,
+ * which follow within moments, still find the session current.
+ */
+const SESSION_RECHECK_MS = 25_000;
+
+/**
+ * Once the database has answered that it holds no row for a token, the token
+ * is refused without asking again for this long. A token is handed out only
+ * once its row is written (NewSession.saved), so this only spares the
+ * database a token that does not exist.
+ */
+const UNKNOWN_SESSION_RECHECK_MS = 5 * 60_000;
+
+/**
+ * Lookups for tokens this instance holds no session for, the only kind a
+ * made-up token can cause: at most this many at once, then
+ * UNKNOWN_SESSION_LOOKUPS_PER_SECOND. Past that a token is not looked up, and
+ * its request is told to retry.
+ */
+const UNKNOWN_SESSION_LOOKUP_BURST = 10;
+const UNKNOWN_SESSION_LOOKUPS_PER_SECOND = 1;
+
+/**
+ * After a failed read, how long before another may start. A request refused
+ * meanwhile is told to retry after the same time (Retry-After).
+ */
+export const SESSIONS_RETRY_AFTER_MS = 5_000;
+
+/**
+ * A query that has not answered by then counts as failed. The database
+ * connection has a connect timeout but no statement timeout, so a query can
+ * hang; without this, its token would never be looked up again.
+ */
+const SESSIONS_QUERY_TIMEOUT_MS = 10_000;
+
+/**
+ * The same for a sign-in's save or a sign-out's delete, which a person waits
+ * on. Shorter, so the route answers 503 with Retry-After before the platform
+ * ends the function (Netlify's default limit is 10 seconds). A write given up
+ * on may still commit later: a delete is safe to repeat, and a session whose
+ * save was given up on was never handed out.
+ */
+const SESSIONS_WRITE_TIMEOUT_MS = 5_000;
+
+/** `work`, failed if it has not settled within `ms`. */
+function withinTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gaveUp = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`auth_sessions query did not answer within ${ms} ms`)), ms);
+    // Never keep a process alive just to give up on a query.
+    (timer as { unref?: () => void }).unref?.();
+  });
+  return Promise.race([work, gaveUp]).finally(() => clearTimeout(timer));
+}
+
+// ─── Session Store ───────────────────────────────────────────────────────────
+
+/** The most signed-out or expired session tokens an instance remembers. */
+export const MAX_ENDED_SESSIONS = 10_000;
+
+/** A session token this instance signed out, or dropped as expired. */
+interface Ending {
+  at: number;
+  /** The delete of its row: in flight, or how it went (true: the row is gone). */
+  deleted: Promise<boolean> | boolean;
+}
+
+/**
+ * Session store. The database (auth_sessions) is the record. Each serverless
+ * instance keeps the sessions it has read in memory, because every route's
+ * auth check is synchronous:
+ *   - a request carrying a session token this instance holds no session for
+ *     looks the token up first (loadSession, which waitForCredentials in
+ *     src/app/api/v1/_shared.ts awaits);
+ *   - a session is trusted for SESSION_TRUST_MS after its row was read, and a
+ *     request carrying its token reads it again once it is SESSION_RECHECK_MS
+ *     old, so a session signed out, or ended, on any instance is refused on
+ *     every other within 30 seconds;
+ *   - a new token may be handed out only once its row is written
+ *     (NewSession.saved), and a sign-out deletes the row before it says the
+ *     session is ended (SignedOut.recorded);
+ *   - if the database cannot answer, a token that may be valid is not
+ *     refused: sessionNotYetCheckable, and the route answers 503 with
+ *     Retry-After rather than 401.
+ * Without a database (dev, tests) memory is the only store and nothing is
+ * looked up.
  */
 class SessionStore {
-  private sessions = new Map<string, Session>();
+  private sessions = new Map<string, HeldSession>();
   /**
-   * Session tokens this instance signed out, or dropped as expired, with when.
-   * A load from Postgres can read a session before its sign-out deletes the
-   * row; this keeps that copy out, and tells such a token apart from one not
-   * yet loaded. At most MAX_ENDED_SESSIONS, oldest dropped first, and none
-   * older than a session can live (pruneExpired).
+   * Session tokens this instance signed out, or dropped as expired. A lookup
+   * sent before the sign-out can answer with the row after it; this keeps
+   * that copy out, and answers for such a token without a lookup. At most
+   * MAX_ENDED_SESSIONS, oldest dropped first, and none older than a session
+   * can live (pruneExpired).
    */
-  private ended = new Map<string, number>();
+  private ended = new Map<string, Ending>();
   private readonly maxAge = 7 * 24 * 60 * 60 * 1000; // 7 days
-  private createCounter = 0;
+  private putCounter = 0;
 
-  create(userId: string, userRole: Session["userRole"], email: string, businessId: string | null): Session {
-    this.createCounter += 1;
-    // Prune expired sessions every 100th create to avoid unbounded Map growth
-    if (this.createCounter % 100 === 0) {
-      this.pruneExpired();
-    }
+  create(userId: string, userRole: Session["userRole"], email: string, businessId: string | null): NewSession {
     const token = generateSessionToken();
     const now = Date.now();
-    const session: Session = { token, userId, userRole, businessId, email, createdAt: now, expiresAt: now + this.maxAge };
-    this.sessions.set(token, session);
-    // Best-effort write-through. If DB write fails, session still works
-    // for this process (and JWT cookie auth still works regardless).
-    void persistSession(session).catch(() => { /* logged inside */ });
-    return session;
+    const held: HeldSession = {
+      token,
+      userId,
+      userRole,
+      businessId,
+      email,
+      createdAt: now,
+      expiresAt: now + this.maxAge,
+      // This instance's own write in flight: newer than any answer a lookup brings back meanwhile.
+      readAt: usingDb ? Number.POSITIVE_INFINITY : now,
+    };
+    this.put(held);
+    const saved = persistSession(held).then((ok) => {
+      if (ok) held.readAt = Date.now();
+      else if (this.sessions.get(token) === held) this.sessions.delete(token);
+      return ok;
+    });
+    return { ...publicSession(held), saved };
   }
 
+  /**
+   * The session for this token, or null: none, expired, or (with a database)
+   * not read within SESSION_TRUST_MS, so it may have been signed out on
+   * another instance. A request carrying the token reads it first
+   * (loadSession).
+   */
   get(token: string): Session | null {
     const session = this.sessions.get(token);
     if (!session) return null;
-    if (Date.now() > session.expiresAt) {
+    const now = Date.now();
+    if (now > session.expiresAt) {
       this.sessions.delete(token);
       this.end(token);
-      void destroySessionInDb(token);
       return null;
     }
-    return session;
+    if (usingDb && now - session.readAt >= SESSION_TRUST_MS) return null;
+    return publicSession(session);
   }
 
   /**
-   * Sign a session out. True when this instance held it.
+   * Sign a session out: here at once, and in Postgres. The stored row is
+   * deleted whether or not this instance holds the session, which may have
+   * been made on another. Only a well-formed session token can have a row, so
+   * anything else (the access JWT a browser's sign-out sends, or junk)
+   * touches neither the database nor this store. A token already signed out
+   * here is not deleted again, unless that delete was not recorded.
    *
-   * The stored row is deleted whether or not this instance holds the session:
-   * on a new instance it may be stored but not loaded yet. Only a well-formed
-   * session token can have a row, so anything else (the access JWT a
-   * browser's sign-out sends, or junk) touches neither the database nor this
-   * store, and a token already signed out here is not deleted again.
+   * A token this instance never held may be made up, and sign-out is never
+   * rate-limited, so its delete takes a turn from the same cap as a lookup
+   * (UNKNOWN_SESSION_LOOKUP_BURST): past it, nothing is sent and the sign-out
+   * is not recorded, so the route answers 503 to retry.
    */
-  destroy(token: string): boolean {
-    const removed = this.sessions.delete(token);
-    if (removed || (isSessionToken(token) && !this.ended.has(token))) {
-      this.end(token);
-      void destroySessionInDb(token);
+  async destroy(token: string): Promise<SignedOut> {
+    const held = this.sessions.delete(token);
+    if (!held && !isSessionToken(token)) return { ended: false, recorded: true };
+    const prior = this.ended.get(token);
+    if (!held && prior) {
+      if (prior.deleted === true) return { ended: false, recorded: true };
+      // A delete still in flight answers for this sign-out too, so no request
+      // waits for two deletes (SESSIONS_WRITE_TIMEOUT_MS each).
+      if (prior.deleted !== false) return { ended: false, recorded: await prior.deleted };
+      // The earlier delete was refused or given up on: send it again.
+    } else if (!held && usingDb && !takeLookupToken(Date.now())) {
+      return { ended: false, recorded: false };
     }
-    return removed;
+    const deleting = this.end(token);
+    const { deleted, removedRow } = await deleting;
+    return { ended: held || removedRow, recorded: deleted };
   }
 
-  /** Remember a session token as ended here, within MAX_ENDED_SESSIONS. */
-  private end(token: string): void {
+  /** Remember a session token as ended here, within MAX_ENDED_SESSIONS, and delete its row. */
+  private end(token: string): Promise<{ deleted: boolean; removedRow: boolean }> {
+    const deleting = deleteSessionRow(token);
+    const deleted = deleting.then((r) => r.deleted);
+    const ending: Ending = { at: Date.now(), deleted };
+    void deleted.then((done) => {
+      ending.deleted = done;
+    });
     this.ended.delete(token);
-    this.ended.set(token, Date.now());
+    this.ended.set(token, ending);
     if (this.ended.size > MAX_ENDED_SESSIONS) {
       const oldest = this.ended.keys().next().value;
       if (oldest !== undefined) this.ended.delete(oldest);
     }
+    return deleting;
+  }
+
+  /** Add a session, or replace this instance's copy of it. */
+  private put(session: HeldSession): void {
+    this.sessions.set(session.token, session);
+    this.putCounter += 1;
+    // Prune every 100th add, so the Map cannot grow without bound.
+    if (this.putCounter % 100 === 0) this.pruneExpired();
+  }
+
+  /** This instance's copy of a session, whatever its age. */
+  held(token: string): HeldSession | null {
+    return this.sessions.get(token) ?? null;
+  }
+
+  /** True when this instance signed the token out, or dropped it as expired. */
+  hasEnded(token: string): boolean {
+    return this.ended.has(token);
   }
 
   /**
-   * Hydrate the cache from Postgres on cold start. A session this instance
-   * already holds, or ended, is kept as it is: that copy is at least as new as
-   * the row, which may have been read before a sign-out here.
+   * Make this instance's copy of a session what the database answered to a
+   * lookup sent at `readAt`: `row` is the token's row, or null if there is
+   * none. A session this instance ended, or wrote or read since `readAt` (in
+   * the same millisecond included), is newer than the answer and is kept.
+   *
+   * Milliseconds are fine-grained enough here (the API-key store's business
+   * list read is another matter): a session is read only by its token, one
+   * read at a time (`lookups`), and again only once its copy is
+   * SESSION_RECHECK_MS old, so no two reads of one token start in the same
+   * millisecond.
    */
-  hydrate(rows: Array<Session>): void {
-    for (const s of rows) {
-      if (this.sessions.has(s.token) || this.ended.has(s.token)) continue;
-      if (Date.now() < s.expiresAt) this.sessions.set(s.token, s);
+  applyAnswer(token: string, row: Session | null, readAt: number): void {
+    if (this.ended.has(token)) return;
+    const held = this.sessions.get(token);
+    if (held && held.readAt >= readAt) return;
+    if (!row) {
+      if (held) this.sessions.delete(token);
+      return;
     }
+    this.put({ ...row, readAt });
   }
 
-  /** True when this instance holds the session or ended it, so can answer for it without a load. */
+  /** True when this instance holds the session or ended it, whatever its age. */
   knows(token: string): boolean {
     return this.sessions.has(token) || this.ended.has(token);
   }
@@ -162,155 +364,211 @@ class SessionStore {
         pruned += 1;
       }
     }
-    // A token ended longer ago than a session lives has no row a load could return.
-    for (const [token, endedAt] of this.ended) {
-      if (now - endedAt > this.maxAge) this.ended.delete(token);
+    // A token ended longer ago than a session lives has no row a lookup could return.
+    for (const [token, ending] of this.ended) {
+      if (now - ending.at > this.maxAge) this.ended.delete(token);
     }
     if (pruned > 0) {
       console.warn(`[SessionStore] Pruned ${pruned} expired session(s). Active: ${this.sessions.size}`);
     }
     return pruned;
   }
+
+  /** Test-only: wipe everything. */
+  _reset(): void {
+    this.sessions.clear();
+    this.ended.clear();
+    this.putCounter = 0;
+  }
 }
 
 export const sessionStore = new SessionStore();
 
-/** The most signed-out or expired session tokens an instance remembers. */
-export const MAX_ENDED_SESSIONS = 10_000;
+// ─── Postgres ───────────────────────────────────────────────────────────────
 
-// ─── Postgres write-through ─────────────────────────────────────────────────
+/** Every lookup selects these columns. */
+const SESSION_COLUMNS = "token, user_id, user_role, email, business_id, created_at, expires_at";
 
-async function persistSession(s: Session): Promise<void> {
-  const { db, InMemoryConnection } = await import("@/lib/db/connection");
-  if (db instanceof InMemoryConnection) return;
-  try {
-    await db.query(
-      `INSERT INTO auth_sessions (token, user_id, user_role, email, business_id, created_at, expires_at, last_activity_at)
-       VALUES ($1, $2, $3, $4, $5, to_timestamp($6/1000.0), to_timestamp($7/1000.0), now())
-       ON CONFLICT (token) DO NOTHING`,
-      [s.token, s.userId, s.userRole, s.email, s.businessId, s.createdAt, s.expiresAt]
-    );
-  } catch (e) {
-    console.error("[sessions] persist failed:", e instanceof Error ? e.message : e);
-  }
+interface SessionRow {
+  token: string;
+  user_id: string;
+  user_role: Session["userRole"];
+  email: string;
+  business_id: string | null;
+  created_at: string | Date;
+  expires_at: string | Date;
 }
 
-async function destroySessionInDb(token: string): Promise<void> {
-  const { db, InMemoryConnection } = await import("@/lib/db/connection");
-  if (db instanceof InMemoryConnection) return;
-  try {
-    await db.query(`DELETE FROM auth_sessions WHERE token = $1`, [token]);
-  } catch (e) {
-    console.error("[sessions] destroy failed:", e instanceof Error ? e.message : e);
-  }
+function fromRow(r: SessionRow): Session {
+  return {
+    token: r.token,
+    userId: r.user_id,
+    userRole: r.user_role,
+    email: r.email,
+    businessId: r.business_id,
+    createdAt: new Date(r.created_at).getTime(),
+    expiresAt: new Date(r.expires_at).getTime(),
+  };
 }
 
-/**
- * Load every unexpired session from Postgres into the cache. True once the
- * cache holds them (always, with no database configured); false if the query
- * failed.
- */
-async function hydrateSessionsFromDb(): Promise<boolean> {
-  const { db, InMemoryConnection } = await import("@/lib/db/connection");
-  if (db instanceof InMemoryConnection) return true;
+/** Write a new session's row. True once written (at once with no database). */
+async function persistSession(s: Session): Promise<boolean> {
+  if (!usingDb) return true;
   try {
-    const result = await db.query<{
-      token: string; user_id: string; user_role: Session["userRole"];
-      email: string; business_id: string | null;
-      created_at: string; expires_at: string;
-    }>(`SELECT token, user_id, user_role, email, business_id, created_at, expires_at
-        FROM auth_sessions WHERE expires_at > now()`);
-    sessionStore.hydrate(
-      result.rows.map((r) => ({
-        token: r.token,
-        userId: r.user_id,
-        userRole: r.user_role,
-        email: r.email,
-        businessId: r.business_id,
-        createdAt: new Date(r.created_at).getTime(),
-        expiresAt: new Date(r.expires_at).getTime(),
-      }))
+    await withinTimeout(
+      db.query(
+        `INSERT INTO auth_sessions (token, user_id, user_role, email, business_id, created_at, expires_at, last_activity_at)
+         VALUES ($1, $2, $3, $4, $5, to_timestamp($6/1000.0), to_timestamp($7/1000.0), now())
+         ON CONFLICT (token) DO NOTHING`,
+        [s.token, s.userId, s.userRole, s.email, s.businessId, s.createdAt, s.expiresAt],
+      ),
+      SESSIONS_WRITE_TIMEOUT_MS,
     );
     return true;
   } catch (e) {
-    console.error("[sessions] hydrate failed:", e instanceof Error ? e.message : e);
-    captureError(e, { source: "sessions.hydrate" });
+    captureError(e, { source: "sessions.save" });
     return false;
   }
 }
 
 /**
- * After a failed session load, how long before another may start. A request
- * refused meanwhile is told to retry after the same time (Retry-After).
+ * Delete a session's row. `deleted`: the database has no row for it now (at
+ * once with no database); `removedRow`: this delete removed one.
  */
-export const SESSIONS_RETRY_AFTER_MS = 5_000;
+async function deleteSessionRow(token: string): Promise<{ deleted: boolean; removedRow: boolean }> {
+  if (!usingDb) return { deleted: true, removedRow: false };
+  try {
+    const result = await withinTimeout(
+      db.query<{ token: string }>(`DELETE FROM auth_sessions WHERE token = $1 RETURNING token`, [token]),
+      SESSIONS_WRITE_TIMEOUT_MS,
+    );
+    return { deleted: true, removedRow: result.rows.some((r) => r.token === token) };
+  } catch (e) {
+    captureError(e, { source: "sessions.delete" });
+    return { deleted: false, removedRow: false };
+  }
+}
+
+// ─── Looking sessions up ────────────────────────────────────────────────────
+
+/** When the database last answered that it held no row for each token, oldest first. */
+const answeredNoneAt = new Map<string, number>();
+
+function noteNone(token: string, at: number): void {
+  answeredNoneAt.delete(token);
+  answeredNoneAt.set(token, at);
+  // Forget answers too old to use, so made-up tokens cannot pile up here.
+  const now = Date.now();
+  for (const [t, when] of answeredNoneAt) {
+    if (now - when < UNKNOWN_SESSION_RECHECK_MS) break;
+    answeredNoneAt.delete(t);
+  }
+}
+
+function answeredNoneRecently(token: string, now: number): boolean {
+  const at = answeredNoneAt.get(token);
+  return at !== undefined && now - at < UNKNOWN_SESSION_RECHECK_MS;
+}
+
+let lookupTokens = UNKNOWN_SESSION_LOOKUP_BURST;
+let lookupTokensAt = Date.now();
+
+function takeLookupToken(now: number): boolean {
+  const refill = (Math.max(0, now - lookupTokensAt) / 1000) * UNKNOWN_SESSION_LOOKUPS_PER_SECOND;
+  lookupTokens = Math.min(UNKNOWN_SESSION_LOOKUP_BURST, lookupTokens + refill);
+  lookupTokensAt = now;
+  if (lookupTokens < 1) return false;
+  lookupTokens -= 1;
+  return true;
+}
+
+/** The lookup in flight for each token, shared by every request that needs it. */
+const lookups = new Map<string, Promise<void>>();
+let lastFailedAt = Number.NEGATIVE_INFINITY;
+
+async function lookUpSession(token: string): Promise<void> {
+  const readAt = Date.now();
+  try {
+    const result = await withinTimeout(
+      db.query<SessionRow>(`SELECT ${SESSION_COLUMNS} FROM auth_sessions WHERE token = $1`, [token]),
+      SESSIONS_QUERY_TIMEOUT_MS,
+    );
+    const row = result.rows.find((r) => r.token === token) ?? null;
+    sessionStore.applyAnswer(token, row ? fromRow(row) : null, readAt);
+    if (!row) noteNone(token, readAt);
+  } catch (e) {
+    lastFailedAt = Date.now();
+    captureError(e, { source: "sessions.lookup" });
+  }
+}
+
+/** A session this instance holds that no later read can let in again. */
+function isFinal(s: Session, now: number): boolean {
+  return now > s.expiresAt;
+}
 
 /**
- * A load that has not answered by then counts as failed: the database
- * connection has a connect timeout but no statement timeout, so a query can
- * hang. Without this, that instance would hold every session request.
+ * Make sure this instance can check `token`: look it up if this instance
+ * holds no session for it, or read its row again once the row is
+ * SESSION_RECHECK_MS old. Never rejects. If the database cannot answer, the
+ * token stays unchecked (sessionNotYetCheckable), and a route that refuses
+ * its request answers 503 with Retry-After rather than 401. Does nothing
+ * without a database, or for a token that could never be a session token, or
+ * one this instance ended.
+ *
+ * Made-up tokens cannot cost a query each: a token the database had no row
+ * for is not looked up again for UNKNOWN_SESSION_RECHECK_MS, and lookups for
+ * tokens this instance holds no session for are capped
+ * (UNKNOWN_SESSION_LOOKUP_BURST, then UNKNOWN_SESSION_LOOKUPS_PER_SECOND). A
+ * session in use costs a read every SESSION_RECHECK_MS on each instance that
+ * sees it, and only while requests carry it.
  */
-const SESSIONS_LOAD_TIMEOUT_MS = 10_000;
-
-// True once the cache holds every unexpired stored session.
-let sessionsAreLoaded = false;
-// The load in progress, or the one that succeeded. A failed load is dropped,
-// and the next starts no sooner than SESSIONS_RETRY_AFTER_MS later, so a
-// database that is down is not queried again by every session request.
-let sessionsLoad: Promise<boolean> | null = null;
-let lastSessionsLoadFailedAt = Number.NEGATIVE_INFINITY;
-
-function hydrateSessionsWithinTimeout(): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const gaveUp = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), SESSIONS_LOAD_TIMEOUT_MS);
-    // Never keep a process alive just to give up on a load.
-    (timer as { unref?: () => void }).unref?.();
-  });
-  return Promise.race([hydrateSessionsFromDb(), gaveUp]).finally(() => clearTimeout(timer));
-}
-
-function ensureSessionsLoaded(): Promise<boolean> {
-  if (sessionsLoad) return sessionsLoad;
-  if (Date.now() - lastSessionsLoadFailedAt < SESSIONS_RETRY_AFTER_MS) return Promise.resolve(false);
-  sessionsLoad = hydrateSessionsWithinTimeout().then((loaded) => {
-    if (loaded) {
-      sessionsAreLoaded = true;
-    } else {
-      lastSessionsLoadFailedAt = Date.now();
-      sessionsLoad = null;
-    }
-    return loaded;
-  });
-  return sessionsLoad;
-}
-// Start loading at module load, so sessions are usually in memory before the
-// first session request arrives.
-void ensureSessionsLoaded();
-
-/**
- * Wait until this instance's cache holds every stored session. Resolves false
- * if that load failed (or failed within the last SESSIONS_RETRY_AFTER_MS); a
- * later call tries again.
- */
-export function sessionsLoaded(): Promise<boolean> {
-  return ensureSessionsLoaded();
-}
-
-/** A session token is 64 lowercase hex characters (generateSessionToken). */
-export function isSessionToken(token: string): boolean {
-  return /^[0-9a-f]{64}$/.test(token);
+export function loadSession(token: string): Promise<void> {
+  if (!usingDb || !isSessionToken(token) || sessionStore.hasEnded(token)) return Promise.resolve();
+  const now = Date.now();
+  const held = sessionStore.held(token);
+  if (held) {
+    if (isFinal(held, now) || now - held.readAt < SESSION_RECHECK_MS) return Promise.resolve();
+  } else if (answeredNoneRecently(token, now)) {
+    return Promise.resolve();
+  }
+  const pending = lookups.get(token);
+  if (pending) return pending;
+  if (now - lastFailedAt < SESSIONS_RETRY_AFTER_MS) return Promise.resolve();
+  if (!held && !takeLookupToken(now)) return Promise.resolve();
+  const lookup = lookUpSession(token).finally(() => lookups.delete(token));
+  lookups.set(token, lookup);
+  return lookup;
 }
 
 /**
- * True when this session token cannot be checked yet: it is well-formed, this
- * instance neither holds it nor ended it, and the stored sessions have not
- * loaded. It may well be valid, so a request refused for want of it should be
- * told to retry, not that it is invalid.
+ * True when this session token cannot be checked yet: it is well-formed, a
+ * database is configured, and this instance has no current answer for it.
+ * Either it holds no session for the token and the database has not said
+ * lately that there is none, or it holds the session as live but has not
+ * read it within SESSION_TRUST_MS. The token may well be valid, so a request
+ * refused for want of it should be told to retry, not that it is invalid. A
+ * token this instance ended, or whose session has expired, is answered:
+ * refused.
  */
 export function sessionNotYetCheckable(token: string): boolean {
-  return !sessionsAreLoaded && isSessionToken(token) && !sessionStore.knows(token);
+  if (!usingDb || !isSessionToken(token) || sessionStore.hasEnded(token)) return false;
+  const now = Date.now();
+  const held = sessionStore.held(token);
+  if (held) return !isFinal(held, now) && now - held.readAt >= SESSION_TRUST_MS;
+  return !answeredNoneRecently(token, now);
 }
+
+/** Test helper. Do not call from production code. */
+export function _resetSessionStore(): void {
+  sessionStore._reset();
+  answeredNoneAt.clear();
+  lookups.clear();
+  lookupTokens = UNKNOWN_SESSION_LOOKUP_BURST;
+  lookupTokensAt = Date.now();
+  lastFailedAt = Number.NEGATIVE_INFINITY;
+}
+
 export type { Session };
 
 // ─── JWT Utilities ─────────────────────────────────────────────────────────

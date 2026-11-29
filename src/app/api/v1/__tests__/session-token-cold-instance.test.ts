@@ -3,24 +3,27 @@
  *
  * Sign-in and sign-up return `token`: a 7-day session token, sent back as
  * `Authorization: Bearer <token>`, and documented that way in API.md. Each
- * instance keeps sessions in memory and loads them from Postgres when the auth
- * module first loads. Session checks are synchronous, so a session request
- * that reached a new instance before that load answered was refused 401 as if
- * the token were invalid, and a load that failed was never tried again. API
- * keys had the same fault (see api-key-cold-instance.test.ts); sessions now
- * get the same fix:
- *   - a request that carries a well-formed session token waits for the load,
+ * instance keeps sessions in memory. It used to load them from Postgres when
+ * the auth module first loaded; session checks are synchronous, so a session
+ * request that reached a new instance before that load answered was refused
+ * 401 as if the token were invalid, and a load that failed was never tried
+ * again. API keys had the same fault (see api-key-cold-instance.test.ts).
+ * Since then an instance reads a session's row when a request first carries
+ * its token (session-token-other-instance.test.ts), and what holds here is:
+ *   - a request that carries a well-formed session token waits for that read,
  *     3 seconds at most; one without does not wait;
  *   - where a route refuses the caller and the token could not be checked
- *     (the sessions have not loaded), the answer is 503 with Retry-After,
- *     never 401; the sign-in route's session checks answer the same way;
- *   - a failed load is reported and tried again once Retry-After has passed;
+ *     (the read failed or has not answered), the answer is 503 with
+ *     Retry-After, never 401; the sign-in route's session checks answer the
+ *     same way;
+ *   - a failed read is reported and tried again once Retry-After has passed;
  *   - sign-out on a new instance deletes the stored session, and a session
  *     signed out here stays signed out when a load that read it finishes.
  *
  * Only the database is faked. The session store, the auth helpers and the
  * routes are the real ones, loaded fresh for each test the way a new instance
- * loads them. All tokens, ids and emails here are made up.
+ * loads them. "The sessions load" below is the read of the token's row. All
+ * tokens, ids and emails here are made up.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -81,7 +84,7 @@ const fails = async (): Promise<SessionRow[]> => {
   throw new Error("connection terminated");
 };
 
-/** How many times the session store has queried for its sessions. */
+/** How many times the session store has read auth_sessions. */
 const sessionLoads = () =>
   dbQuery.mock.calls.filter(([sql]) => /^\s*select[\s\S]*\bfrom auth_sessions\b/i.test(String(sql))).length;
 
@@ -249,7 +252,7 @@ describe("a session-token request when the sessions cannot be loaded", () => {
 
     await call(bearer(TOKEN));
 
-    const reports = captureError.mock.calls.filter(([, context]) => (context as { source?: string })?.source === "sessions.hydrate");
+    const reports = captureError.mock.calls.filter(([, context]) => (context as { source?: string })?.source === "sessions.lookup");
     expect(reports.length).toBeGreaterThan(0);
   });
 
@@ -279,9 +282,9 @@ describe("a session-token request when the sessions cannot be loaded", () => {
       return [rowFor(TOKEN)];
     });
     const call = await webhooks.load();
-    const { sessionsLoaded } = await import("@/lib/auth");
-    expect(await sessionsLoaded()).toBe(false); // the load this instance started has failed
     vi.useFakeTimers({ toFake: ["Date"] });
+    expect((await call(bearer(TOKEN))).status).toBe(503); // its read failed
+    expect(sessionLoads()).toBe(1);
     databaseUp = true;
 
     expect((await call(bearer(TOKEN))).status).toBe(503);
@@ -335,8 +338,11 @@ describe("a session load that does not answer", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     let databaseAnswers = false;
     database(() => (databaseAnswers ? Promise.resolve([rowFor(TOKEN)]) : new Promise<SessionRow[]>(() => {})));
-    const call = await webhooks.load(); // this instance's load starts, and hangs
-    await vi.advanceTimersByTimeAsync(10_000);
+    const call = await webhooks.load();
+    const first = call(bearer(TOKEN)); // its read starts, and hangs
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect((await first).status).toBe(503); // a request waits 3 seconds at most
+    await vi.advanceTimersByTimeAsync(7_000);
     databaseAnswers = true;
     await vi.advanceTimersByTimeAsync(5_000);
 
@@ -393,13 +399,17 @@ describe("signing out on a cold instance", () => {
     database(fails);
     await webhooks.load();
     const { sessionStore, MAX_ENDED_SESSIONS } = await import("@/lib/auth");
-    const tokenNo = (i: number) => i.toString(16).padStart(64, "0");
+    // Sessions this instance made: a token it never held takes a turn from the
+    // lookup cap, so made-up ones could not fill the list quickly.
+    const tokens = Array.from({ length: MAX_ENDED_SESSIONS + 1 }, () =>
+      sessionStore.create(OWNER, "business", "owner@example.test", BIZ).token,
+    );
 
-    for (let i = 0; i <= MAX_ENDED_SESSIONS; i++) sessionStore.destroy(tokenNo(i));
+    for (const token of tokens) void sessionStore.destroy(token);
 
-    expect(sessionStore.knows(tokenNo(0))).toBe(false);
-    expect(sessionStore.knows(tokenNo(1))).toBe(true);
-    expect(sessionStore.knows(tokenNo(MAX_ENDED_SESSIONS))).toBe(true);
+    expect(sessionStore.knows(tokens[0])).toBe(false);
+    expect(sessionStore.knows(tokens[1])).toBe(true);
+    expect(sessionStore.knows(tokens[MAX_ENDED_SESSIONS])).toBe(true);
   });
 
   it("deletes the stored session, though this instance has not loaded it", async () => {
@@ -420,10 +430,12 @@ describe("signing out on a cold instance", () => {
     });
     const call = await webhooks.load();
     const { sessionStore } = await import("@/lib/auth");
+    const first = call(bearer(TOKEN)); // its read starts, and waits
+    await pause();
     sessionStore.destroy(TOKEN);
 
     sessions.open();
-    await pause(); // the load finishes and writes what it read
+    await first; // the read finishes and writes what it read
 
     expect((await call(bearer(TOKEN))).status).toBe(401);
   });
