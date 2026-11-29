@@ -15,7 +15,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
 
-const { dbQuery } = vi.hoisted(() => ({ dbQuery: vi.fn() }));
+// Answers from the start, so the reads modules make as they load (submissions,
+// subscriptions) find nothing rather than fail. A failed subscriptions read
+// makes routes answer "retry" for a while.
+const { dbQuery } = vi.hoisted(() => ({ dbQuery: vi.fn(async () => ({ rows: [], rowCount: 0, duration: 0 })) }));
 
 vi.mock("@/lib/db/connection", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/lib/db/connection")>();
