@@ -26,6 +26,8 @@ import { validateId, validateString, validateNumber, validateEnum } from "@/lib/
 import { requireOwnership } from "@/lib/security/owner";
 import { eventPublisher } from "@/lib/realtime/publisher";
 import { findAction, findPlatform } from "@/lib/platforms";
+import { loadActiveLifecycles } from "@/lib/campaign-state-machine/persist";
+import { getCampaignBusinesses } from "@/lib/campaign-business";
 import { pluginManager } from "@/lib/plugin-system";
 import {
   checkCampaignLimit,
@@ -148,13 +150,22 @@ async function listActiveForNonOwner(
     await ensureBusinessCampaignsLoaded(v.data);
     campaigns = campaignManager.listByBusiness(v.data).filter((c) => c.state === "active");
   } else {
-    campaigns = campaignManager.listByState("active");
+    const read = await loadActiveLifecycles();
+    // A failed read is not "no campaigns": the portal would tell an influencer none are live.
+    if (!read.ok) {
+      return err("SERVICE_UNAVAILABLE", "Campaigns cannot be read right now. Retry shortly.", 503, {
+        "Retry-After": "5",
+      });
+    }
+    campaigns = activeAcrossInstances(read.lifecycles);
   }
 
   const total = campaigns.length;
   const offset = (page - 1) * perPage;
+  const pageItems = campaigns.slice(offset, offset + perPage);
+  const businesses = await getCampaignBusinesses(pageItems.map((c) => c.businessId));
   return ok({
-    campaigns: campaigns.slice(offset, offset + perPage).map(publicCampaignView),
+    campaigns: pageItems.map((c) => publicCampaignView(c, businesses.get(c.businessId)?.name ?? null)),
     total,
     page,
     perPage,
@@ -163,15 +174,33 @@ async function listActiveForNonOwner(
 }
 
 /**
- * What anyone may see of a live campaign: what the public /c page shows.
- * Leaves out the state history (who changed it, and the reason they gave)
- * and the spend.
+ * Every business's active campaigns: the durable rows, where this instance's
+ * own copy of a campaign stands in for its row (it is what this instance's /c
+ * page and submission checks go by), plus active campaigns only this
+ * instance holds. Nothing is loaded into the manager, so a list never leaves
+ * this instance holding a copy that goes stale when the campaign changes on
+ * another one. Newest launch first, so pages stay put.
  */
-function publicCampaignView(c: CampaignLifecycle) {
+function activeAcrossInstances(durable: CampaignLifecycle[]): CampaignLifecycle[] {
+  const byId = new Map<string, CampaignLifecycle>();
+  for (const row of durable) byId.set(row.id, campaignManager.getState(row.id) ?? row);
+  for (const held of campaignManager.listByState("active")) byId.set(held.id, held);
+  return [...byId.values()]
+    .filter((c) => c.state === "active")
+    .sort((a, b) => b.expiry.launchedAt.localeCompare(a.expiry.launchedAt) || a.id.localeCompare(b.id));
+}
+
+/**
+ * What anyone may see of a live campaign: what the public /c page shows,
+ * including its business's name (null when none is known). Leaves out the
+ * state history (who changed it, and the reason they gave) and the spend.
+ */
+function publicCampaignView(c: CampaignLifecycle, businessName: string | null) {
   return {
     id: c.id,
     state: c.state,
     businessId: c.businessId,
+    businessName,
     name: c.name,
     actions: c.actions,
     budget: { allocated: c.budget.allocated, type: c.budget.type },

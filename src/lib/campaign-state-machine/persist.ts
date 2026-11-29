@@ -310,6 +310,42 @@ export function ensureBusinessCampaignsLoaded(businessId: string): Promise<void>
   return p;
 }
 
+// ─── Every business's active campaigns (the list across instances) ──────────
+
+/** The most active campaigns one read returns, newest launch first. */
+export const ACTIVE_CAMPAIGNS_READ_LIMIT = 1000;
+
+/** Every active campaign, or `ok: false` when the read failed (never "none"). */
+export type ActiveCampaignsRead = { ok: true; lifecycles: CampaignLifecycle[] } | { ok: false };
+
+/**
+ * Read the active campaigns of every business from the durable table. This is
+ * the list across instances: each instance's campaignManager holds only the
+ * campaigns it has touched. Registers nothing in the manager.
+ */
+export async function loadActiveLifecycles(): Promise<ActiveCampaignsRead> {
+  const store = getInMemoryStore();
+  if (store) {
+    const rows = store.selectMany(CAMPAIGN_TABLE, { state: "active" }, { perPage: 1_000_000 })
+      .rows as unknown as CampaignDbRow[];
+    return { ok: true, lifecycles: rows.map(rowToLifecycle) };
+  }
+  try {
+    const res = await db.query<CampaignDbRow>(
+      `SELECT id, business_id, name, description, guidelines, actions, state,
+              budget_allocated, budget_spent, budget_type, discount_value, discount_type,
+              completions, max_completions, ftc_disclosures, launched_at, expires_at, transitions
+         FROM launched_campaign_state WHERE state = 'active'
+         ORDER BY launched_at DESC LIMIT $1`,
+      [ACTIVE_CAMPAIGNS_READ_LIMIT],
+    );
+    return { ok: true, lifecycles: res.rows.map(rowToLifecycle) };
+  } catch (e) {
+    captureError(e, { source: "campaign-persist.loadActiveLifecycles" });
+    return { ok: false };
+  }
+}
+
 /** Test helper: drop durable rows + the per-business load guard. */
 export function clearCampaignStore(): void {
   businessLoads.clear();
