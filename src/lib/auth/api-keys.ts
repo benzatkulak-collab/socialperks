@@ -422,6 +422,14 @@ async function hydrateFromDb(): Promise<boolean> {
  */
 export const API_KEYS_RETRY_AFTER_MS = 5_000;
 
+/**
+ * A load that has not answered by then counts as failed. The database
+ * connection has a connect timeout but no statement timeout, so a query can
+ * hang; without this, that instance would hold every key request and then
+ * answer 503 until it was replaced.
+ */
+const API_KEYS_LOAD_TIMEOUT_MS = 10_000;
+
 // True once the cache holds every active key in the database (from the
 // start, with no database configured).
 let keysLoaded = !usingDb;
@@ -431,10 +439,21 @@ let keysLoaded = !usingDb;
 let _hydratePromise: Promise<boolean> | null = null;
 let lastFailedAt = Number.NEGATIVE_INFINITY;
 
+/** hydrateFromDb, counted as failed if it has not answered within API_KEYS_LOAD_TIMEOUT_MS. */
+function hydrateWithinTimeout(): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gaveUp = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), API_KEYS_LOAD_TIMEOUT_MS);
+    // Never keep a process alive just to give up on a load.
+    (timer as { unref?: () => void }).unref?.();
+  });
+  return Promise.race([hydrateFromDb(), gaveUp]).finally(() => clearTimeout(timer));
+}
+
 function ensureHydrated(): Promise<boolean> {
   if (_hydratePromise) return _hydratePromise;
   if (Date.now() - lastFailedAt < API_KEYS_RETRY_AFTER_MS) return Promise.resolve(false);
-  _hydratePromise = hydrateFromDb().then((loaded) => {
+  _hydratePromise = hydrateWithinTimeout().then((loaded) => {
     if (loaded) {
       keysLoaded = true;
     } else {

@@ -30,7 +30,7 @@ import { createApiKey } from "@/lib/auth/api-keys";
 import { generateCsrfToken } from "@/lib/security/csrf";
 import { verifyPerkToken } from "@/lib/security/perk-link";
 import { campaignManager } from "@/lib/campaign-state-machine";
-import { clearStore as clearSubmissions, getStore } from "@/lib/submissions";
+import { clearStore as clearSubmissions, getStore, __resetSubmissionsCacheForTests } from "@/lib/submissions";
 import { getWallet, clearStore as clearWallets } from "@/lib/perk-wallet";
 import { _resetUsage } from "@/lib/billing/enforcement";
 import { emailProvider, type EmailMessage } from "@/lib/email";
@@ -179,6 +179,35 @@ describe("an API key files proof for a customer", () => {
   });
 });
 
+describe("the one-submission-per-action rule on a new instance", () => {
+  it("refuses a key's second submission when the first is only in storage", async () => {
+    expect((await fileWithKey(proof())).status).toBe(201);
+    __resetSubmissionsCacheForTests(); // a new instance: an empty cache, the stored rows kept
+
+    const { status, json } = await fileWithKey(proof({ proofUrl: "https://example.test/screenshots/story-2.png" }));
+
+    expect(status).toBe(400);
+    expect(json.error.code).toBe("DUPLICATE_SUBMISSION");
+  });
+
+  it("refuses the public form's second submission when the first is only in storage", async () => {
+    const body = {
+      campaignId: CAMPAIGN,
+      actionId: "ig_st",
+      email: CUSTOMER_EMAIL,
+      proofUrl: "https://example.test/screenshots/story-1.png",
+      proofType: "screenshot",
+    };
+    expect((await post(submitPublic, "/api/v1/submissions/public", {}, body)).status).toBe(201);
+    __resetSubmissionsCacheForTests();
+
+    const res = await post(submitPublic, "/api/v1/submissions/public", {}, { ...body, proofUrl: "https://example.test/screenshots/story-2.png" });
+
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.code).toBe("DUPLICATE_SUBMISSION");
+  });
+});
+
 describe("what an API key may not file", () => {
   it("is refused without a customer email (400 CUSTOMER_EMAIL_REQUIRED), and nothing is stored", async () => {
     const { status, json } = await fileWithKey(proof({ customerEmail: undefined }));
@@ -227,6 +256,37 @@ describe("a signed-in account", () => {
     const { submission } = (await res.json()).data;
     expect(submission.userId).toBe(creator);
     expect(getStore().get(submission.id)!.metadata.email).toBeUndefined();
+  });
+});
+
+describe("who filed a submission", () => {
+  it("cannot be claimed by a signed-in account: a filedBy in its metadata is dropped", async () => {
+    const creator = "usr_test_agent_claimer";
+    const res = await post(submit, "/api/v1/submissions", signedIn(creator, "influencer", null), proof({
+      metadata: { filedBy: `agent:${key.record.id}`, handle: "@claimer" },
+    }));
+    expect(res.status).toBe(201);
+    const stored = getStore().get((await res.json()).data.submission.id)!;
+    expect(stored.metadata.filedBy).toBeUndefined();
+    expect(stored.metadata.handle).toBe("@claimer");
+  });
+
+  it("cannot be claimed on the public form either", async () => {
+    const res = await post(submitPublic, "/api/v1/submissions/public", {}, {
+      campaignId: CAMPAIGN,
+      actionId: "ig_st",
+      email: "sam.sample@example.test",
+      proofUrl: "https://example.test/screenshots/story-3.png",
+      proofType: "screenshot",
+      metadata: { filedBy: `agent:${key.record.id}` },
+    });
+    expect(res.status).toBe(201);
+    expect(getStore().get((await res.json()).data.submission.id)!.metadata.filedBy).toBeUndefined();
+  });
+
+  it("is the key, when a key files it", async () => {
+    const { json } = await fileWithKey(proof({ metadata: { filedBy: "agent:someone-else" } }));
+    expect(getStore().get(json.data.submission.id)!.metadata.filedBy).toBe(`agent:${key.record.id}`);
   });
 });
 

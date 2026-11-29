@@ -26,7 +26,11 @@ import { validateId, validateString, validateEnum } from "@/lib/security/validat
 import { checkProofUrl } from "@/lib/verification/url-checker";
 import { findAction } from "@/lib/platforms";
 import { campaignManager } from "@/lib/campaign-state-machine";
-import { ensureCampaignLoaded, ensureBusinessCampaignsLoaded } from "@/lib/campaign-state-machine/persist";
+import {
+  ensureCampaignLoaded,
+  ensureCampaignLoadedChecked,
+  ensureBusinessCampaignsLoaded,
+} from "@/lib/campaign-state-machine/persist";
 import { eventPublisher } from "@/lib/realtime/publisher";
 
 // ─── GET ────────────────────────────────────────────────────────────────────
@@ -193,13 +197,20 @@ export const POST = withTiming(async (req: NextRequest) => {
   // Whose submission this is. SECURITY: never body.userId — that was an
   // impersonation vector (any auth'd caller could submit on behalf of any
   // other user by forging it). A signed-in account submits as itself; an API
-  // key, for the customer it names (see forCustomer).
-  let submitter = { userId: user.id, metadata: body.metadata ?? {} };
+  // key, for the customer it names (see forCustomer). Only the server says
+  // which key filed a submission: a filedBy in the request is dropped.
+  const requestMetadata: Record<string, unknown> = { ...(body.metadata ?? {}) };
+  delete requestMetadata.filedBy;
+  let submitter = { userId: user.id, metadata: requestMetadata };
   if (user.role === "agent") {
-    const filing = await forCustomer(user, cv.data, av.data, body.customerEmail, body.metadata ?? {});
+    const filing = await forCustomer(user, cv.data, av.data, body.customerEmail, requestMetadata);
     if (filing instanceof NextResponse) return filing;
     submitter = filing;
   }
+
+  // Cold-start: load the stored submissions first, so the one-per-action
+  // duplicate check below sees them, not only this instance's.
+  await hydrateSubmissions();
 
   // Create submission via the submissions engine
   const result = createSubmission(
@@ -284,7 +295,8 @@ export const POST = withTiming(async (req: NextRequest) => {
  * As on the public form, the campaign must be active and accept the action.
  * It must also be the key's own business's: an agent files only into its own
  * business's review queue. An unknown campaign gets the same 403 as another
- * business's, as in GET.
+ * business's, as in GET; a campaign that could not be read gets 503 with
+ * Retry-After, since the next try may well succeed.
  */
 async function forCustomer(
   user: AuthUser,
@@ -303,7 +315,14 @@ async function forCustomer(
   const customer = customerByEmail(customerEmail, "customerEmail");
   if (!customer.ok) return err("INVALID_CUSTOMER_EMAIL", customer.message, 400);
 
-  const campaign = await ensureCampaignLoaded(campaignId);
+  // A read that failed is not "no such campaign": tell the key to retry.
+  const read = await ensureCampaignLoadedChecked(campaignId);
+  if (!read.ok) {
+    return err("SERVICE_UNAVAILABLE", "The campaign cannot be read right now. Retry shortly.", 503, {
+      "Retry-After": "5",
+    });
+  }
+  const campaign = read.lifecycle;
   if (!campaign || !user.businessId || campaign.businessId !== user.businessId) {
     return err("TENANT_ACCESS_DENIED", "Cannot file submissions for another business's campaign", 403);
   }

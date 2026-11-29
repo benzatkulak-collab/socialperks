@@ -414,7 +414,7 @@ const TOOLS: Tool[] = [
   {
     name: "submitProof",
     description:
-      "Submit a customer's proof of completion for one of the calling business's active campaigns — a public URL to a post, a screenshot, a video, or platform-verified data. The submission is the customer's, named by customerEmail: when the business approves it, the perk goes to that customer and the approval email, with the link to their perk, goes to that address. The submission enters the business's review queue.",
+      "Submit a customer's proof of completion for one of the calling business's active campaigns — a public URL to a post, a screenshot, a video, or platform-verified data. The submission is the customer's, named by customerEmail: when the business approves it, the perk goes to that customer and the approval email, with the link to their perk, goes to that address. The submission enters the business's review queue, where the business (or its auto-review agent, if it runs one) approves or rejects it.",
     requiresAuth: true,
     // Counts against the monthly submissions quota on the business's
     // plan. On most plans the limit is per-month, not per-call.

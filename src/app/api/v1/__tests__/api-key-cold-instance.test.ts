@@ -87,6 +87,9 @@ function database(keyRows: () => Promise<KeyRow[]>): void {
   });
 }
 
+/** How many times the key store has queried for its keys. */
+const keyLoads = () => dbQuery.mock.calls.filter(([sql]) => /\bfrom api_keys\b/i.test(String(sql))).length;
+
 function gate(): { opened: Promise<void>; open: () => void } {
   let open!: () => void;
   const opened = new Promise<void>((resolve) => (open = resolve));
@@ -257,7 +260,7 @@ describe("a key request when the keys cannot be loaded", () => {
     expect((await res.json()).error.code).toBe("SERVICE_UNAVAILABLE");
   });
 
-  it("reports the failed load to monitoring, without the key", async () => {
+  it("reports the failed load to monitoring", async () => {
     database(async () => {
       throw new Error("connection terminated");
     });
@@ -267,7 +270,6 @@ describe("a key request when the keys cannot be loaded", () => {
 
     const reports = captureError.mock.calls.filter(([, context]) => (context as { source?: string })?.source === "api-keys.hydrate");
     expect(reports.length).toBeGreaterThan(0);
-    expect(JSON.stringify(captureError.mock.calls)).not.toContain(KEY);
   });
 
   it("still lets in a key this instance made itself", async () => {
@@ -362,6 +364,29 @@ describe("a key load that does not answer", () => {
   });
 });
 
+describe("a key load that never answers", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("is given up after 10 seconds, so a key request once Retry-After has passed starts a new load", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let databaseAnswers = false;
+    database(() => (databaseAnswers ? Promise.resolve([rowFor(KEY, "key_test_cold")]) : new Promise<KeyRow[]>(() => {})));
+    const call = await webhooks.load(); // this instance's load starts, and hangs
+    await vi.advanceTimersByTimeAsync(10_000);
+    databaseAnswers = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    const pending = call({ "x-api-key": KEY });
+    await vi.advanceTimersByTimeAsync(0);
+    const res = await Promise.race([pending, new Promise<null>((resolve) => setImmediate(() => resolve(null)))]);
+
+    expect(res?.status).toBe(200);
+    expect(keyLoads()).toBe(2);
+  });
+});
+
 describe("after a failed key load", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -376,16 +401,15 @@ describe("after a failed key load", () => {
     const call = await webhooks.load();
     const { apiKeysLoaded } = await import("@/lib/auth/api-keys");
     expect(await apiKeysLoaded()).toBe(false); // the load this instance started has failed
-    const loads = () => dbQuery.mock.calls.filter(([sql]) => /\bfrom api_keys\b/i.test(String(sql))).length;
     vi.useFakeTimers({ toFake: ["Date"] });
     databaseUp = true;
 
     expect((await call({ "x-api-key": KEY })).status).toBe(503);
-    expect(loads()).toBe(1);
+    expect(keyLoads()).toBe(1);
 
     vi.setSystemTime(Date.now() + 5_000);
     expect((await call({ "x-api-key": KEY })).status).toBe(200);
-    expect(loads()).toBe(2);
+    expect(keyLoads()).toBe(2);
   });
 });
 

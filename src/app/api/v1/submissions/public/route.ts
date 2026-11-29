@@ -27,7 +27,7 @@ import {
   withTiming,
 } from "../../_shared";
 import { validateId, validateString, validateEnum } from "@/lib/security/validate";
-import { createSubmission } from "@/lib/submissions";
+import { createSubmission, hydrateSubmissions } from "@/lib/submissions";
 import { customerByEmail } from "@/lib/submissions/customer";
 import type { ProofType } from "@/lib/types";
 import { campaignManager } from "@/lib/campaign-state-machine";
@@ -123,13 +123,19 @@ export const POST = withTiming(async (req: NextRequest) => {
   // 9. Create the submission via the engine, under the customer's stable id:
   //    derived from the email (customerByEmail), so repeat submissions from
   //    the same email roll up, including ones an API key files for them.
+  //    Cold-start: load the stored submissions first, so the one-per-action
+  //    duplicate check sees them. Only the server says which API key filed a
+  //    submission, so a filedBy in the request is dropped.
+  await hydrateSubmissions();
+  const metadata: Record<string, unknown> = { ...(body.metadata ?? {}) };
+  delete metadata.filedBy;
   const result = createSubmission(
     cv.data,
     customer.userId,
     av.data,
     pv.data,
     pt.data as ProofType,
-    { ...(body.metadata ?? {}), anonymous: true, email: customer.email },
+    { ...metadata, anonymous: true, email: customer.email },
   );
 
   if (!result.success) {

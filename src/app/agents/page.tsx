@@ -37,18 +37,24 @@ const { data } = await campaigns.json();
 // e.g. "Post an Instagram Reel featuring Maria's Coffee → 15% off"`;
 
 const CODE_EXAMPLE_SUBMIT = `// 3. Submit proof after your agent posts
-// Use the API key from /dashboard/api-keys (mint with a human signed in once).
+// Signed in as your agent's account (step 1), the submission is that
+// account's. A signed-in write also needs a CSRF token.
+const csrf = await fetch("https://socialperks.app/api/v1/csrf", {
+  headers: { Authorization: \`Bearer \${token}\` },
+});
+const { data: { csrfToken } } = await csrf.json();
+
 const submission = await fetch(
   "https://socialperks.app/api/v1/submissions",
   {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "x-api-key": process.env.SOCIAL_PERKS_API_KEY,
+      Authorization: \`Bearer \${token}\`,
+      "X-CSRF-Token": csrfToken,
     },
     body: JSON.stringify({
       campaignId: "campaign-uuid",
-      userId: "your-agent-id",
       actionId: "ig_rl",  // Instagram Reel — see /actions for full catalog
       proofUrl: "https://instagram.com/reel/...",
       proofType: "url",
@@ -58,7 +64,10 @@ const submission = await fetch(
 
 // Submission is verified automatically (URL freshness, screenshot
 // consistency, account-history fingerprinting, ML fraud model).
-// Reward is credited to your account when verification passes.`;
+// Reward is credited to your account when the business approves it.
+//
+// A business's API key (x-api-key) submits for one of its customers
+// instead: it names the customer in customerEmail, and the perk is theirs.`;
 
 const USE_CASES = [
   {
