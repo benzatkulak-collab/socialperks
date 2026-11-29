@@ -22,12 +22,7 @@ import { InfluencerPortal } from "../portal";
 const seed = createSeedData();
 const influencer = seed.influencers[0];
 
-/**
- * A live campaign, as GET /api/v1/campaigns lists it. Today's portal reads
- * /api/v1/discover and, when that gives nothing, shows its sample campaigns,
- * so these tests submit to the first sample. This answer is for the portal
- * once its Discover tab reads the campaign list.
- */
+/** A live campaign, as GET /api/v1/campaigns lists it for the Discover tab. */
 const LIVE_CAMPAIGN = {
   id: "camp_test_portal_answer",
   state: "active",
