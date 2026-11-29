@@ -381,9 +381,9 @@ export const POST = withTiming(async (req: NextRequest) => {
     });
 
     // Phase 11: durable write-through. Without this, every redeploy
-    // wipes campaign state. Best-effort — manager has the canonical
-    // in-memory record either way.
-    void persistLifecycle(lifecycle, { name: nv.data, actions: body.actions });
+    // wipes campaign state, and other instances never see the launch.
+    // Awaited before answering: see persistLifecycle.
+    await persistLifecycle(lifecycle, { name: nv.data, actions: body.actions });
 
     eventPublisher.publish("campaign.created", { campaignId, name: nv.data }, bv.data);
     recordUsage(tenant.tenantId, "campaigns_created");
@@ -483,8 +483,9 @@ export const PUT = withTiming(async (req: NextRequest) => {
           break;
       }
 
-      // Persist the transition so pause/resume/end survives a cold start.
-      void persistLifecycle(updated!);
+      // Persist the transition so pause/resume/end survives a cold start and
+      // reaches other instances. Awaited before answering: see persistLifecycle.
+      await persistLifecycle(updated!);
 
       return ok({ campaign: updated! });
     } catch (error) {
@@ -594,8 +595,8 @@ export const PUT = withTiming(async (req: NextRequest) => {
 
   // Persist the in-place lifecycle edits (budget/discount/maxCompletions/expiry
   // were mutated above) plus the editable display fields, so a cold start
-  // doesn't revert them.
-  void persistLifecycle(lifecycle, {
+  // doesn't revert them. Awaited before answering: see persistLifecycle.
+  await persistLifecycle(lifecycle, {
     name: typeof updates.name === "string" ? updates.name : undefined,
     description: typeof updates.description === "string" ? updates.description : undefined,
     guidelines: typeof updates.guidelines === "string" ? updates.guidelines : undefined,

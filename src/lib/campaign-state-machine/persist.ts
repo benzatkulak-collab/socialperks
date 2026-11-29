@@ -132,6 +132,13 @@ function rowToLifecycle(r: CampaignDbRow): CampaignLifecycle {
  * Durably persist a campaign lifecycle (insert on launch, upsert on every
  * subsequent transition/edit). Best-effort — the manager already holds the
  * canonical in-memory record, so a DB error is captured but never thrown.
+ *
+ * A route awaits this before it answers. Other instances know a campaign only
+ * from this row (the influencer list, the /c page, the submission checks), and
+ * on serverless a function can be frozen once its response is sent, so a write
+ * still running then may never reach Postgres (see putUser in
+ * src/lib/auth/user-store.ts). Each route that calls it has a test that holds
+ * the write and checks the answer waits for it (`*-write-db.test.ts`).
  */
 export async function persistLifecycle(
   lifecycle: CampaignLifecycle,
