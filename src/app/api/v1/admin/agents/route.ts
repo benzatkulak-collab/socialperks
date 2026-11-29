@@ -62,7 +62,7 @@ export const PATCH = withTiming(async (req: NextRequest) => {
     if (!VALID_MODES.includes(body.mode)) {
       return err("INVALID_INPUT", `mode must be one of: ${VALID_MODES.join(", ")}`);
     }
-    agentRegistry.setMode(body.agentId, body.mode, `user:${user.id}`);
+    await agentRegistry.setMode(body.agentId, body.mode, `user:${user.id}`);
   }
 
   if (body.config) {
@@ -86,7 +86,7 @@ export const PATCH = withTiming(async (req: NextRequest) => {
       if (knob) merged.custom[k] = clamp(v, knob.min, knob.max);
     }
 
-    agentRegistry.setConfig(body.agentId, merged, `user:${user.id}`);
+    await agentRegistry.setConfig(body.agentId, merged, `user:${user.id}`);
   }
 
   const after = agentRegistry.get(body.agentId)!;

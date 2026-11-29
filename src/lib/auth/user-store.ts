@@ -198,7 +198,7 @@ export async function ensureUsersSeeded(): Promise<void> {
         createdAt: now,
       };
       users.set(ADMIN_EMAIL, record);
-      if (!existing) void persistUser(record);
+      if (!existing) await persistUser(record);
     }
 
     // SECURITY: demo accounts (yoga@demo.com … seeded with the public PIN
@@ -228,7 +228,7 @@ export async function ensureUsersSeeded(): Promise<void> {
         createdAt: now,
       };
       users.set(biz.email, record);
-      void persistUser(record);
+      await persistUser(record);
     }
 
     for (const inf of seed.influencers) {
@@ -246,7 +246,7 @@ export async function ensureUsersSeeded(): Promise<void> {
         createdAt: now,
       };
       users.set(inf.email, record);
-      void persistUser(record);
+      await persistUser(record);
     }
 
     seeded = true;
@@ -314,16 +314,24 @@ export function putUser(record: UserRecord): Promise<void> {
   return persistUser(record);
 }
 
-export function updateUser(
+/**
+ * Change an account. The map is updated at once, so this instance sees the
+ * change before the promise settles; the promise resolves once the row's
+ * write has finished (as putUser's does), so await it before answering:
+ * other instances read the account from that row, and on Netlify a write
+ * still running when the answer is sent may never reach Postgres. A failed
+ * write is logged, never thrown (persistUser).
+ */
+export async function updateUser(
   email: string,
   patch: Partial<Omit<UserRecord, "id" | "email" | "createdAt">>
-): UserRecord | null {
+): Promise<UserRecord | null> {
   const key = email.toLowerCase().trim();
   const existing = users.get(key);
   if (!existing) return null;
   const updated = { ...existing, ...patch };
   users.set(key, updated);
-  void persistUser(updated);
+  await persistUser(updated);
   return updated;
 }
 

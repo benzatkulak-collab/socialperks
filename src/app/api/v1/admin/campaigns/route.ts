@@ -79,7 +79,7 @@ export const POST = withTiming(async (req: NextRequest) => {
     // the next cold start (a force-ended abusive campaign must stay ended).
     void persistLifecycle(updated!);
 
-    audit({
+    await audit({
       action: "auth.role_changed", // closest existing enum — admin force action on resource
       actor: `user:${user.id}`,
       businessId: lifecycle.businessId,

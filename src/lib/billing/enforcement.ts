@@ -163,14 +163,18 @@ export function checkCompletionLimit(
  * Increment the monthly completion counter for a business.
  * Call this after a submission is approved and perk awarded.
  *
- * Writes to in-memory cache synchronously AND fires a write-through to
- * Postgres so the counter survives cold starts (was the revenue leak —
- * free tier got effectively unlimited completions across redeploys).
+ * Writes to in-memory cache synchronously AND writes through to Postgres
+ * so the counter survives cold starts (was the revenue leak — free tier got
+ * effectively unlimited completions across redeploys). The promise resolves
+ * once that write has finished: await it before answering, since other
+ * instances check the limit against the row, and on Netlify a write still
+ * running when the answer is sent may never reach Postgres. It never
+ * rejects (persistUsageDelta).
  */
-export function recordCompletion(businessId: string): void {
+export function recordCompletion(businessId: string): Promise<void> {
   const usage = getUsage(businessId);
   usage.completions += 1;
-  void persistUsageDelta(businessId, usage.month, "completions");
+  return persistUsageDelta(businessId, usage.month, "completions");
 }
 
 // ─── AI Generation Limit ───────────────────────────────────────────────────
@@ -195,13 +199,14 @@ export function checkAiGenerationLimit(
  * Increment the monthly AI generation counter for a business.
  * Call this after a successful AI generation.
  *
- * Writes to in-memory cache synchronously AND fires a write-through to
- * Postgres so the counter survives cold starts.
+ * Writes to in-memory cache synchronously AND writes through to Postgres
+ * so the counter survives cold starts. Await the promise before answering,
+ * as with recordCompletion. It never rejects.
  */
-export function recordAiGeneration(businessId: string): void {
+export function recordAiGeneration(businessId: string): Promise<void> {
   const usage = getUsage(businessId);
   usage.aiGenerations += 1;
-  void persistUsageDelta(businessId, usage.month, "aiGenerations");
+  return persistUsageDelta(businessId, usage.month, "aiGenerations");
 }
 
 // ─── Postgres write-through + read-through hydration ───────────────────────

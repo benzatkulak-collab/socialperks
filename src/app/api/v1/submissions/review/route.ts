@@ -206,7 +206,7 @@ export const POST = withTiming(async (req: NextRequest) => {
   // A founder review goes to the audit log, naming the business it was for.
   // (A business's own review is recorded by the submission's reviewedBy.)
   if (!tenant) {
-    audit({
+    await audit({
       action: "admin.submission.reviewed",
       actor: `user:${reviewer.user.id}`,
       businessId: campaignLifecycle.businessId,
@@ -255,8 +255,9 @@ export const POST = withTiming(async (req: NextRequest) => {
         await persistPerk(awardResult.data, submission.userId, campaign.businessId);
       }
 
-      // Record usage against monthly completion limit
-      recordCompletion(completionBusinessId);
+      // Record usage against monthly completion limit. Awaited before
+      // answering, so the limit sees it on every instance (see recordCompletion).
+      await recordCompletion(completionBusinessId);
 
       perk = {
         ...awardResult.data,

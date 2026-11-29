@@ -83,7 +83,7 @@ export const POST = withTiming(async (req: NextRequest) => {
       const message = e instanceof Error ? e.message : "Webhook signature verification failed";
       // Audit failed signature attempts — these are security signals
       // (someone is trying to forge Stripe events).
-      audit({
+      await audit({
         action: "billing.webhook_signature_failed",
         actor: "stripe-webhook",
         ok: false,

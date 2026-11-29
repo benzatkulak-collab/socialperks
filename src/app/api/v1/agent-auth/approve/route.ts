@@ -151,7 +151,7 @@ export const POST = withTiming(async (req: NextRequest) => {
     agentName: body.agentName,
   });
 
-  audit({
+  await audit({
     action: "agent_auth.approved",
     actor: `user:${user.id}`,
     businessId: user.businessId,
