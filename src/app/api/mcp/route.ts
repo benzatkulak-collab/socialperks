@@ -144,8 +144,8 @@ function retryAfterSeconds(value: string | null, now = Date.now()): number | nul
 
 /**
  * Wraps the downstream REST call and captures both the parsed body
- * AND the response metadata. Older single-return callRestApi remains
- * usable by tools that don't need the meta.
+ * AND the response metadata. Tools call it through callRestApi, which
+ * records the metadata in their context.
  */
 async function callRestApiWithMeta(
   baseUrl: string,

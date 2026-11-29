@@ -141,10 +141,10 @@ export async function persistSubmission(s: SubmissionRow): Promise<void> {
   }
 }
 
-/** Load every persisted submission row (for cold-start hydration). Best-effort. */
 /** A read of the stored submissions that tells "none" ([]) apart from a read that failed. */
 export type SubmissionRowsRead = { ok: true; rows: SubmissionRow[] } | { ok: false };
 
+/** Load every persisted submission row (for cold-start hydration). */
 export async function loadAllSubmissionRowsChecked(): Promise<SubmissionRowsRead> {
   const store = getInMemoryStore();
   if (store) {

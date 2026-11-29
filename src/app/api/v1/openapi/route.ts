@@ -133,7 +133,8 @@ function buildSpec() {
           type: "http",
           scheme: "bearer",
           bearerFormat: "JWT",
-          description: "JWT issued by /api/v1/auth.",
+          description:
+            "The access JWT, or the session token, that /api/v1/auth returns. A session token that cannot be checked yet gets 503 with Retry-After: retry, it was not rejected.",
         },
         PartnerKey: {
           type: "http",

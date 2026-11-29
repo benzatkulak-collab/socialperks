@@ -162,7 +162,10 @@ export class SocialPerks {
 
   /** Campaign management. Requires auth. */
   readonly campaigns = {
-    /** A page of campaigns: a business's own, or (without one) active campaigns. */
+    /**
+     * A page of campaigns. An API key, or a business, gets its own business's;
+     * the founder gets every campaign; any other account gets active ones only.
+     */
     list: (
       params: { status?: CampaignState; businessId?: string; page?: number; perPage?: number } = {}
     ): Promise<CampaignPage> =>
