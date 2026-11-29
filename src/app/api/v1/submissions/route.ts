@@ -15,6 +15,7 @@ import {
   getQuery,
   paginate,
   withTiming,
+  serviceUnavailable,
   type AuthUser,
 } from "../_shared";
 import { recordUsage } from "@/lib/multi-tenant/isolation";
@@ -25,9 +26,8 @@ import type { ProofType, SubmissionStatus } from "@/lib/types";
 import { validateId, validateString, validateEnum } from "@/lib/security/validate";
 import { checkProofUrl } from "@/lib/verification/url-checker";
 import { findAction } from "@/lib/platforms";
-import { campaignManager } from "@/lib/campaign-state-machine";
+import { campaignManager, type CampaignLifecycle } from "@/lib/campaign-state-machine";
 import {
-  ensureCampaignLoaded,
   ensureCampaignLoadedChecked,
   ensureBusinessCampaignsLoaded,
 } from "@/lib/campaign-state-machine/persist";
@@ -102,30 +102,43 @@ export const GET = withTiming(async (req: NextRequest) => {
 
     // Cold-start: load the campaign from durable storage FIRST and DENY when
     // it's unknown — a fresh lambda's empty manager must not turn into a
-    // skipped ownership check.
+    // skipped ownership check. A read that failed is not "unknown": retry.
     if (filters.campaignId) {
-      const campaign = await ensureCampaignLoaded(filters.campaignId);
+      const read = await ensureCampaignLoadedChecked(filters.campaignId);
+      if (!read.ok) return campaignsUnavailable();
+      const campaign = read.lifecycle;
       if (!campaign || campaign.businessId !== ownBusinessId) {
         return err("TENANT_ACCESS_DENIED", "Cannot access submissions for another business's campaign", 403);
       }
     }
 
-    filters.campaignIds = await campaignIdsOf(ownBusinessId);
+    const ids = await campaignIdsOf(ownBusinessId);
+    if (!ids) return campaignsUnavailable();
+    filters.campaignIds = ids;
   } else if (user.role === "admin") {
     // The founder: every submission, narrowed to one business if asked.
-    if (businessId) filters.campaignIds = await campaignIdsOf(businessId);
+    if (businessId) {
+      const ids = await campaignIdsOf(businessId);
+      if (!ids) return campaignsUnavailable();
+      filters.campaignIds = ids;
+    }
   } else {
     // No business: only the caller's own submissions.
     if (filters.userId && filters.userId !== user.id) {
       return err("FORBIDDEN", "You can only list your own submissions", 403);
     }
     filters.userId = user.id;
-    if (businessId) filters.campaignIds = await campaignIdsOf(businessId);
+    if (businessId) {
+      const ids = await campaignIdsOf(businessId);
+      if (!ids) return campaignsUnavailable();
+      filters.campaignIds = ids;
+    }
   }
 
   // Cold-start: rehydrate the in-memory cache from durable storage so a fresh
   // serverless instance doesn't report an empty submission list / zero earnings.
-  await hydrateSubmissions();
+  // If that read failed, a list would leave out the stored submissions: retry.
+  if (!(await hydrateSubmissions())) return submissionsUnavailable();
 
   // Scope and filters are applied before pagination, so pages and totals
   // count only what this caller may see.
@@ -143,12 +156,15 @@ export const GET = withTiming(async (req: NextRequest) => {
 /**
  * The ids of a business's campaigns. Cold-start: loads its durable campaigns
  * first, so the set isn't empty (which would hide its whole review queue
- * after a redeploy).
+ * after a redeploy). Null when they could not be read.
  */
-async function campaignIdsOf(businessId: string): Promise<Set<string>> {
-  await ensureBusinessCampaignsLoaded(businessId);
+async function campaignIdsOf(businessId: string): Promise<Set<string> | null> {
+  if (!(await ensureBusinessCampaignsLoaded(businessId))) return null;
   return new Set(campaignManager.listByBusiness(businessId).map((c) => c.id));
 }
+
+const campaignsUnavailable = () => serviceUnavailable("Campaigns cannot be read right now. Retry shortly.");
+const submissionsUnavailable = () => serviceUnavailable("Submissions cannot be read right now. Retry shortly.");
 
 // ─── POST ───────────────────────────────────────────────────────────────────
 
@@ -206,11 +222,18 @@ export const POST = withTiming(async (req: NextRequest) => {
     const filing = await forCustomer(user, cv.data, av.data, body.customerEmail, requestMetadata);
     if (filing instanceof NextResponse) return filing;
     submitter = filing;
+  } else {
+    // A signed-in account files as itself, on any business's campaign, which
+    // must exist, be active and offer the action, as on the public form
+    // (Ben, 2026-11-29).
+    const refused = await refusedForSignedIn(cv.data, av.data);
+    if (refused) return refused;
   }
 
   // Cold-start: load the stored submissions first, so the one-per-action
-  // duplicate check below sees them, not only this instance's.
-  await hydrateSubmissions();
+  // duplicate check below sees them, not only this instance's. Without them
+  // the check cannot rule a duplicate out: retry.
+  if (!(await hydrateSubmissions())) return submissionsUnavailable();
 
   // Create submission via the submissions engine
   const result = createSubmission(
@@ -319,15 +342,34 @@ async function forCustomer(
 
   // A read that failed is not "no such campaign": tell the key to retry.
   const read = await ensureCampaignLoadedChecked(campaignId);
-  if (!read.ok) {
-    return err("SERVICE_UNAVAILABLE", "The campaign cannot be read right now. Retry shortly.", 503, {
-      "Retry-After": "5",
-    });
-  }
+  if (!read.ok) return serviceUnavailable("The campaign cannot be read right now. Retry shortly.");
   const campaign = read.lifecycle;
   if (!campaign || !user.businessId || campaign.businessId !== user.businessId) {
     return err("TENANT_ACCESS_DENIED", "Cannot file submissions for another business's campaign", 403);
   }
+  const refused = refusedByCampaign(campaign, actionId);
+  if (refused) return refused;
+
+  return { userId: customer.userId, metadata: { ...metadata, email: customer.email, filedBy: user.id } };
+}
+
+// ─── A signed-in account's submission ───────────────────────────────────────
+
+/**
+ * Why a signed-in account's proof is refused, or null to file it. The
+ * campaign may be any business's, but it must exist (404 otherwise, as on the
+ * public form), be active and offer the action. A campaign that could not be
+ * read gets 503 with Retry-After.
+ */
+async function refusedForSignedIn(campaignId: string, actionId: string): Promise<NextResponse | null> {
+  const read = await ensureCampaignLoadedChecked(campaignId);
+  if (!read.ok) return serviceUnavailable("The campaign cannot be read right now. Retry shortly.");
+  if (!read.lifecycle) return err("CAMPAIGN_NOT_FOUND", "Campaign not found", 404);
+  return refusedByCampaign(read.lifecycle, actionId);
+}
+
+/** The campaign's own checks, for every caller: it is active and offers the action. */
+function refusedByCampaign(campaign: CampaignLifecycle, actionId: string): NextResponse | null {
   if (campaign.state !== "active") {
     return err(
       "CAMPAIGN_NOT_ACTIVE",
@@ -339,8 +381,7 @@ async function forCustomer(
   if (Array.isArray(allowed) && allowed.length > 0 && !allowed.includes(actionId)) {
     return err("ACTION_NOT_ALLOWED", "Action is not part of this campaign", 400);
   }
-
-  return { userId: customer.userId, metadata: { ...metadata, email: customer.email, filedBy: user.id } };
+  return null;
 }
 
 // ─── First-submission notifier ──────────────────────────────────────────────

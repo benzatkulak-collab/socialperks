@@ -16,16 +16,19 @@ import {
   getQuery,
   paginate,
   withTiming,
+  serviceUnavailable,
 } from "../_shared";
 import { withTenant, checkResourceAccess } from "../_tenant";
 import { recordUsage } from "@/lib/multi-tenant/isolation";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import type { CampaignState, CampaignLifecycle } from "@/lib/campaign-state-machine";
-import { persistLifecycle, ensureBusinessCampaignsLoaded, ensureCampaignLoaded } from "@/lib/campaign-state-machine/persist";
+import { persistLifecycle, ensureBusinessCampaignsLoaded, ensureCampaignLoadedChecked } from "@/lib/campaign-state-machine/persist";
 import { validateId, validateString, validateNumber, validateEnum } from "@/lib/security/validate";
 import { requireOwnership } from "@/lib/security/owner";
 import { eventPublisher } from "@/lib/realtime/publisher";
 import { findAction, findPlatform } from "@/lib/platforms";
+import { loadActiveLifecycles, findStoredCampaignIds } from "@/lib/campaign-state-machine/persist";
+import { getCampaignBusinesses } from "@/lib/campaign-business";
 import { pluginManager } from "@/lib/plugin-system";
 import {
   checkCampaignLimit,
@@ -34,6 +37,9 @@ import {
   buildPlanLimitError,
 } from "@/lib/billing/enforcement";
 import { hydrateSubscriptions } from "@/lib/billing/store";
+
+/** A campaign read failed: retry, rather than "not found" or a list without the stored ones. */
+const campaignsUnavailable = () => serviceUnavailable("Campaigns cannot be read right now. Retry shortly.");
 
 // ─── GET ────────────────────────────────────────────────────────────────────
 
@@ -79,7 +85,7 @@ export const GET = withTiming(async (req: NextRequest) => {
 
     // Cold-start: load this business's durable campaigns into the manager so a
     // returning owner doesn't see an empty dashboard after a redeploy.
-    await ensureBusinessCampaignsLoaded(v.data);
+    if (!(await ensureBusinessCampaignsLoaded(v.data))) return campaignsUnavailable();
     campaigns = campaignManager.listByBusiness(v.data);
 
     // Further narrow by state if provided
@@ -90,7 +96,7 @@ export const GET = withTiming(async (req: NextRequest) => {
     }
   } else if (tenantBusinessId) {
     // Authenticated user with no explicit businessId filter: scope to own tenant
-    await ensureBusinessCampaignsLoaded(tenantBusinessId);
+    if (!(await ensureBusinessCampaignsLoaded(tenantBusinessId))) return campaignsUnavailable();
     campaigns = campaignManager.listByBusiness(tenantBusinessId);
 
     if (stateParam) {
@@ -145,16 +151,25 @@ async function listActiveForNonOwner(
   if (businessId) {
     const v = validateId(businessId);
     if (!v.success) return err("INVALID_BUSINESS_ID", v.error, 400);
-    await ensureBusinessCampaignsLoaded(v.data);
+    if (!(await ensureBusinessCampaignsLoaded(v.data))) return campaignsUnavailable();
     campaigns = campaignManager.listByBusiness(v.data).filter((c) => c.state === "active");
   } else {
-    campaigns = campaignManager.listByState("active");
+    const read = await loadActiveLifecycles();
+    // A failed read is not "no campaigns": the portal would tell an influencer none are live.
+    if (!read.ok) {
+      return err("SERVICE_UNAVAILABLE", "Campaigns cannot be read right now. Retry shortly.", 503, {
+        "Retry-After": "5",
+      });
+    }
+    campaigns = await activeAcrossInstances(read.lifecycles);
   }
 
   const total = campaigns.length;
   const offset = (page - 1) * perPage;
+  const pageItems = campaigns.slice(offset, offset + perPage);
+  const businesses = await getCampaignBusinesses(pageItems.map((c) => c.businessId));
   return ok({
-    campaigns: campaigns.slice(offset, offset + perPage).map(publicCampaignView),
+    campaigns: pageItems.map((c) => publicCampaignView(c, businesses.get(c.businessId)?.name ?? null)),
     total,
     page,
     perPage,
@@ -163,15 +178,42 @@ async function listActiveForNonOwner(
 }
 
 /**
- * What anyone may see of a live campaign: what the public /c page shows.
- * Leaves out the state history (who changed it, and the reason they gave)
- * and the spend.
+ * Every business's active campaigns that have not run past their end date.
+ *
+ * A campaign's durable row is the truth: this instance's in-memory copy can be
+ * stale, because a campaign paused, resumed or ended on another instance
+ * changes only the row. An active campaign only this instance holds is added
+ * when the table has no row for it at all (its launch write has not landed);
+ * if that check fails, none is added, as they cannot be told from stale
+ * copies. Nothing is loaded into the manager. Newest launch first, so pages
+ * stay put.
  */
-function publicCampaignView(c: CampaignLifecycle) {
+async function activeAcrossInstances(durableActive: CampaignLifecycle[]): Promise<CampaignLifecycle[]> {
+  const listed = new Map(durableActive.map((c) => [c.id, c]));
+  const heldOnly = campaignManager.listByState("active").filter((c) => !listed.has(c.id));
+  if (heldOnly.length > 0) {
+    const stored = await findStoredCampaignIds(heldOnly.map((c) => c.id));
+    for (const c of heldOnly) {
+      if (stored && !stored.has(c.id)) listed.set(c.id, c);
+    }
+  }
+  const now = Date.now();
+  return [...listed.values()]
+    .filter((c) => c.state === "active" && Date.parse(c.expiry.expiresAt) > now)
+    .sort((a, b) => b.expiry.launchedAt.localeCompare(a.expiry.launchedAt) || a.id.localeCompare(b.id));
+}
+
+/**
+ * What anyone may see of a live campaign: what the public /c page shows,
+ * including its business's name (null when none is known). Leaves out the
+ * state history (who changed it, and the reason they gave) and the spend.
+ */
+function publicCampaignView(c: CampaignLifecycle, businessName: string | null) {
   return {
     id: c.id,
     state: c.state,
     businessId: c.businessId,
+    businessName,
     name: c.name,
     actions: c.actions,
     budget: { allocated: c.budget.allocated, type: c.budget.type },
@@ -297,8 +339,9 @@ export const POST = withTiming(async (req: NextRequest) => {
   // 400 with the bad field, rather than the misleading "upgrade your plan".
   // Cold-start: hydrate durable campaigns first so the limit counts the
   // business's real active campaigns (else a fresh lambda counts 0 and lets a
-  // capped business over-create — or hides their real campaigns).
-  await ensureBusinessCampaignsLoaded(bv.data);
+  // capped business over-create — or hides their real campaigns). If that read
+  // failed, the limit cannot be checked: retry.
+  if (!(await ensureBusinessCampaignsLoaded(bv.data))) return campaignsUnavailable();
   // Cold-start: warm the subscription cache so a paying customer isn't read as
   // "free" (and rejected at the free-tier campaign limit) right after a deploy.
   await hydrateSubscriptions();
@@ -448,7 +491,10 @@ export const PUT = withTiming(async (req: NextRequest) => {
 
   // Look up the campaign (cold-start: load from durable storage if the
   // manager's in-memory Map was wiped by a redeploy).
-  const lifecycle = await ensureCampaignLoaded(cv.data);
+  // A read that failed is not "no such campaign": retry.
+  const read = await ensureCampaignLoadedChecked(cv.data);
+  if (!read.ok) return campaignsUnavailable();
+  const lifecycle = read.lifecycle;
   if (!lifecycle) {
     return err("CAMPAIGN_NOT_FOUND", `Campaign ${cv.data} not found`, 404);
   }

@@ -14,8 +14,11 @@
  * no-op InMemoryConnection.query) and Postgres in prod, best-effort, never throws.
  *
  * Callers that read campaigns should `await ensureBusinessCampaignsLoaded(bizId)`
- * (list paths) or `await ensureCampaignLoaded(id)` (single-campaign paths) before
- * reading the manager, and call `persistLifecycle()` after every mutation.
+ * (list paths; false when the read failed) or `await ensureCampaignLoadedChecked(id)`
+ * (single-campaign paths; `ok: false` when the read failed) before reading the
+ * manager, and answer "retry" (503) on a failed read, never "not found" or a
+ * list without the stored campaigns. Call `persistLifecycle()` after every
+ * mutation.
  */
 
 import { db, getInMemoryStore } from "@/lib/db/connection";
@@ -230,14 +233,16 @@ export async function loadLifecycle(campaignId: string): Promise<CampaignLifecyc
   return read.ok ? read.lifecycle : null;
 }
 
+/** A read of a business's campaigns that tells "none" ([]) apart from a read that failed. */
+export type BusinessCampaignsRead = { ok: true; lifecycles: CampaignLifecycle[] } | { ok: false };
+
 /** Load all of a business's campaigns as full lifecycles (for cold-start hydration). */
-export async function loadLifecyclesForBusiness(businessId: string): Promise<CampaignLifecycle[]> {
+export async function loadLifecyclesForBusinessChecked(businessId: string): Promise<BusinessCampaignsRead> {
   const store = getInMemoryStore();
   if (store) {
-    return (
-      store.selectMany(CAMPAIGN_TABLE, { business_id: businessId }, { perPage: 1_000_000 })
-        .rows as unknown as CampaignDbRow[]
-    ).map(rowToLifecycle);
+    const rows = store.selectMany(CAMPAIGN_TABLE, { business_id: businessId }, { perPage: 1_000_000 })
+      .rows as unknown as CampaignDbRow[];
+    return { ok: true, lifecycles: rows.map(rowToLifecycle) };
   }
   try {
     const res = await db.query<CampaignDbRow>(
@@ -248,11 +253,17 @@ export async function loadLifecyclesForBusiness(businessId: string): Promise<Cam
          ORDER BY launched_at DESC LIMIT 500`,
       [businessId],
     );
-    return res.rows.map(rowToLifecycle);
+    return { ok: true, lifecycles: res.rows.map(rowToLifecycle) };
   } catch (e) {
     captureError(e, { source: "campaign-persist.loadLifecyclesForBusiness" });
-    return [];
+    return { ok: false };
   }
+}
+
+/** loadLifecyclesForBusinessChecked, with a failed read answered as no campaigns. */
+export async function loadLifecyclesForBusiness(businessId: string): Promise<CampaignLifecycle[]> {
+  const read = await loadLifecyclesForBusinessChecked(businessId);
+  return read.ok ? read.lifecycles : [];
 }
 
 // ─── Cold-start hydration into the campaignManager ───────────────────────────
@@ -263,7 +274,16 @@ export async function loadLifecyclesForBusiness(businessId: string): Promise<Cam
  * read the manager before its register() loop has run — the read-after-mark race
  * a boolean guard would allow. Mirrors the perk-wallet/programs `_hydrationPromise`.
  */
-const businessLoads = new Map<string, Promise<void>>();
+const businessLoads = new Map<string, Promise<boolean>>();
+
+/**
+ * After a business's campaigns could not be read, how long before they are
+ * read again. Meanwhile ensureBusinessCampaignsLoaded resolves false at once,
+ * so a database that is down is not queried by every request. Callers answer
+ * with Retry-After for the same time.
+ */
+export const BUSINESS_CAMPAIGNS_RETRY_AFTER_MS = 5_000;
+const businessLoadFailedAt = new Map<string, number>();
 
 /**
  * Ensure a single campaign is in the manager, loading + registering it from the
@@ -291,28 +311,102 @@ export async function ensureCampaignLoadedChecked(campaignId: string): Promise<C
  * once per business per process; registers only ids the manager doesn't already
  * hold so a fresher in-memory write is never clobbered. Concurrent callers share
  * the in-flight promise, so the manager is fully populated before any of them read.
+ *
+ * Resolves true once the business's campaigns are in the manager, false when
+ * the read failed. A failed load is not kept: the next call reads again. A
+ * caller that lists, counts or checks the business's campaigns answers
+ * "retry" on false (serviceUnavailable in src/app/api/v1/_shared.ts), since
+ * the manager then holds only what this instance made or read itself.
  */
-export function ensureBusinessCampaignsLoaded(businessId: string): Promise<void> {
+export function ensureBusinessCampaignsLoaded(businessId: string): Promise<boolean> {
   const existing = businessLoads.get(businessId);
   if (existing) return existing;
+  const failedAt = businessLoadFailedAt.get(businessId);
+  if (failedAt !== undefined && Date.now() - failedAt < BUSINESS_CAMPAIGNS_RETRY_AFTER_MS) {
+    return Promise.resolve(false);
+  }
   const p = (async () => {
     try {
-      const rows = await loadLifecyclesForBusiness(businessId);
-      for (const lc of rows) {
+      const read = await loadLifecyclesForBusinessChecked(businessId);
+      if (!read.ok) {
+        businessLoads.delete(businessId); // read again once Retry-After has passed
+        businessLoadFailedAt.set(businessId, Date.now());
+        return false;
+      }
+      businessLoadFailedAt.delete(businessId);
+      for (const lc of read.lifecycles) {
         if (!campaignManager.getState(lc.id)) campaignManager.register(lc);
       }
+      return true;
     } catch (e) {
-      businessLoads.delete(businessId); // allow a retry on the next request
+      businessLoads.delete(businessId); // read again once Retry-After has passed
+      businessLoadFailedAt.set(businessId, Date.now());
       captureError(e, { source: "campaign-persist.ensureBusinessCampaignsLoaded" });
+      return false;
     }
   })();
   businessLoads.set(businessId, p);
   return p;
 }
 
+// ─── Every business's active campaigns (the list across instances) ──────────
+
+/** The most active campaigns one read returns, newest launch first. */
+export const ACTIVE_CAMPAIGNS_READ_LIMIT = 1000;
+
+/** Every active campaign, or `ok: false` when the read failed (never "none"). */
+export type ActiveCampaignsRead = { ok: true; lifecycles: CampaignLifecycle[] } | { ok: false };
+
+/**
+ * Read the active campaigns of every business from the durable table. This is
+ * the list across instances: each instance's campaignManager holds only the
+ * campaigns it has touched. Registers nothing in the manager.
+ */
+export async function loadActiveLifecycles(): Promise<ActiveCampaignsRead> {
+  const store = getInMemoryStore();
+  if (store) {
+    const rows = store.selectMany(CAMPAIGN_TABLE, { state: "active" }, { perPage: 1_000_000 })
+      .rows as unknown as CampaignDbRow[];
+    return { ok: true, lifecycles: rows.map(rowToLifecycle) };
+  }
+  try {
+    const res = await db.query<CampaignDbRow>(
+      `SELECT id, business_id, name, description, guidelines, actions, state,
+              budget_allocated, budget_spent, budget_type, discount_value, discount_type,
+              completions, max_completions, ftc_disclosures, launched_at, expires_at, transitions
+         FROM launched_campaign_state WHERE state = 'active'
+         ORDER BY launched_at DESC LIMIT $1`,
+      [ACTIVE_CAMPAIGNS_READ_LIMIT],
+    );
+    return { ok: true, lifecycles: res.rows.map(rowToLifecycle) };
+  } catch (e) {
+    captureError(e, { source: "campaign-persist.loadActiveLifecycles" });
+    return { ok: false };
+  }
+}
+
+/** Which of `ids` have a row in the durable table, in any state; null when the read failed. */
+export async function findStoredCampaignIds(ids: readonly string[]): Promise<Set<string> | null> {
+  if (ids.length === 0) return new Set();
+  const store = getInMemoryStore();
+  if (store) return new Set(ids.filter((id) => store.selectById(CAMPAIGN_TABLE, id) !== null));
+  try {
+    const placeholders = ids.map((_, i) => `$${i + 1}`).join(", ");
+    const res = await db.query<{ id: string }>(
+      `SELECT id FROM launched_campaign_state WHERE id IN (${placeholders})`,
+      [...ids],
+    );
+    return new Set(res.rows.map((r) => r.id));
+  } catch (e) {
+    captureError(e, { source: "campaign-persist.findStoredCampaignIds" });
+    return null;
+  }
+}
+
 /** Test helper: drop durable rows + the per-business load guard. */
 export function clearCampaignStore(): void {
   businessLoads.clear();
+  businessLoadFailedAt.clear();
   const store = getInMemoryStore();
   if (!store) return;
   for (const r of store.selectMany(CAMPAIGN_TABLE, {}, { perPage: 1_000_000 }).rows) {
@@ -323,4 +417,5 @@ export function clearCampaignStore(): void {
 /** Test helper: simulate a cold start — forget which businesses were hydrated. */
 export function __resetCampaignHydrationForTests(): void {
   businessLoads.clear();
+  businessLoadFailedAt.clear();
 }

@@ -8,11 +8,11 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, requireAuth, rateLimit, waitForApiKeys } from "../../../_shared";
+import { ok, err, requireAuth, rateLimit, waitForCredentials } from "../../../_shared";
 import { totalEarnedCents, recentEarnings } from "@/lib/earnings";
 
 export async function GET(req: NextRequest) {
-  await waitForApiKeys(req);
+  await waitForCredentials(req);
 
   const limited = rateLimit(req, "standard");
   if (limited) return limited;

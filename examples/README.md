@@ -19,7 +19,7 @@ zero to a working end-to-end loop.
 
 | File | What it shows |
 |---|---|
-| `full-flow.ts` | The whole OAuth + MCP loop in one ~200-line TypeScript script. Demonstrates: authorize, token exchange, listTools, createCampaign, submitProof, getCampaignStats. Reads costs from `_meta` on every response. No external dependencies — just `fetch`. |
+| `full-flow.ts` | The whole OAuth + MCP loop in one TypeScript script (about 275 lines). Demonstrates: authorize, token exchange, `tools/list` and `createCampaign`, reading each tool's cost and each call's `_meta`. No external dependencies — just `fetch`. |
 | `claude-agent.ts` | A Claude agent (via the Anthropic SDK) wired to the Social Perks MCP server. The model drives the workflow — picks the campaign action, decides the perk, monitors submissions. Shows what "the user types a request, the agent does the work" looks like in practice. |
 | `curl-flow.sh` | Same flow as `full-flow.ts` but in raw `curl` commands. Useful for debugging or for porting to languages without a TypeScript runtime handy. |
 

@@ -133,7 +133,8 @@ function buildSpec() {
           type: "http",
           scheme: "bearer",
           bearerFormat: "JWT",
-          description: "JWT issued by /api/v1/auth.",
+          description:
+            "The access JWT, or the session token, that /api/v1/auth returns. A session token that cannot be checked yet gets 503 with Retry-After: retry, it was not rejected.",
         },
         PartnerKey: {
           type: "http",
@@ -434,7 +435,7 @@ function buildSpec() {
           tags: ["Submissions"],
           summary: "Submit proof of completed action",
           description:
-            "A signed-in account submits its own proof. An API key submits a customer's proof and must name the customer in customerEmail: the submission and its perk are that customer's (the same customer id the public campaign page gives that address), and the approval email with the link to the perk goes to that address. With an API key the campaign must be an active campaign of the key's business, and the action one it accepts.",
+            "A signed-in account submits its own proof, on any business's campaign; the campaign must exist (404 CAMPAIGN_NOT_FOUND otherwise), be active (409 CAMPAIGN_NOT_ACTIVE) and accept the action (400 ACTION_NOT_ALLOWED). An API key submits a customer's proof and must name the customer in customerEmail: the submission and its perk are that customer's (the same customer id the public campaign page gives that address), and the approval email with the link to the perk goes to that address. With an API key the campaign must be an active campaign of the key's business, and the action one it accepts.",
           security: [{ BearerAuth: [] }, { ApiKey: [] }],
           requestBody: {
             required: true,

@@ -9,7 +9,16 @@
  */
 
 import type { NextRequest, NextResponse } from "next/server";
-import { ok, err, getUser, rateLimit, parseBody, withTiming } from "../_shared";
+import {
+  ok,
+  err,
+  getUser,
+  rateLimit,
+  parseBody,
+  withTiming,
+  sessionNotCheckedYet,
+  waitForSessionToken,
+} from "../_shared";
 import { metrics, METRIC } from "@/lib/reliability/metrics";
 import {
   hashPassword,
@@ -253,6 +262,10 @@ export const GET = withTiming(async (req: NextRequest) => {
     const renewal = await renewFromRefreshCookie(req);
     if (renewal.ok) return answerRenewed(renewal);
     if (!renewal.noCookie) return renewal.response;
+    // A session token this instance could not check yet is not "no session": retry.
+    const authHeader = req.headers.get("authorization");
+    const unchecked = sessionNotCheckedYet(authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null);
+    if (unchecked) return unchecked;
     return err("NO_TOKEN", "No session token provided. Send Authorization: Bearer <token>.", 401);
   }
 
@@ -610,7 +623,9 @@ export const POST = withTiming(async (req: NextRequest) => {
       const cookieToken = req.cookies.get("sp-access-token")?.value ?? null;
       const token = bearer ?? cookieToken ?? body.token ?? null;
 
-      // Try session store
+      // Try session store. A session token in the body waits for this
+      // instance's sessions to load, as one in the header does (withTiming).
+      await waitForSessionToken(token);
       const session = token ? sessionStore.get(token) : undefined;
       if (session) {
         return ok({
@@ -633,6 +648,9 @@ export const POST = withTiming(async (req: NextRequest) => {
       if (renewal.ok) return answerRenewed(renewal);
       if (!renewal.noCookie) return renewal.response;
 
+      // A session token this instance could not check yet is not invalid: retry.
+      const unchecked = sessionNotCheckedYet(token);
+      if (unchecked) return unchecked;
       return token
         ? err("INVALID_SESSION", "Session is invalid or expired", 401)
         : err("NO_TOKEN", "No session token provided", 401);

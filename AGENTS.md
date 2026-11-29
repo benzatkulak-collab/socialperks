@@ -90,13 +90,22 @@ returns the full schema + each tool's cost model.
       "remaining": 94,
       "resetAt": "2026-05-16T17:00:00Z"
     },
-    "downstreamStatus": 200
+    "downstreamStatus": 200,
+    "retryAfterSeconds": null
   }
 }
 ```
 
 Read `_meta.cost` from the manifest **before** invoking to budget;
 verify `_meta.rateLimit` **after** to detect headroom exhaustion.
+
+`_meta.downstreamStatus` is what the REST route behind the tool answered.
+A 4xx answer is still a result (`isError: false`): its body names the
+refusal. A 5xx answer means the route could not answer, so the result has
+`isError: true`. When the route asked the caller to wait (a `503` with
+`Retry-After`, for example when a campaign could not be read),
+`_meta.retryAfterSeconds` says for how long. Retry after that many seconds:
+nothing was refused.
 
 ### 2. OpenAPI 3.1 spec (recommended for code-gen agents)
 
@@ -195,9 +204,8 @@ authorization-code flow:
    Bearer sp_live_...` on every subsequent call.
 
 **If a call answers `503 SERVICE_UNAVAILABLE` with `Retry-After`,** the
-server could not check your key yet (it was still loading its keys, or
-could not reach its database). Retry after that many seconds and keep the
-key: it was not rejected.
+server could not check your key yet (it could not reach its database in
+time). Retry after that many seconds and keep the key: it was not rejected.
 
 **Submitting proof with an API key:** an API key belongs to a business,
 and submits proof for that business's customers. Name the customer with

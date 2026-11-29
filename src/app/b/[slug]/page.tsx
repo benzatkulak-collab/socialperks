@@ -103,8 +103,12 @@ export default async function BusinessProfilePage({ params }: PageProps) {
   if (!biz) notFound();
 
   // Cold-start: hydrate so this public, SEO-indexed profile (and its JSON-LD)
-  // shows the business's real active campaigns after a redeploy.
-  await ensureBusinessCampaignsLoaded(biz.id);
+  // shows the business's real active campaigns after a redeploy. If that read
+  // failed, show the error page (it offers a retry), not a profile that says
+  // the business offers nothing.
+  if (!(await ensureBusinessCampaignsLoaded(biz.id))) {
+    throw new Error("The business's campaigns cannot be read right now.");
+  }
   const allLifecycles = campaignManager.listByBusiness(biz.id);
   const activeCampaigns = allLifecycles.filter((c) => c.state === "active");
 

@@ -141,11 +141,15 @@ export async function persistSubmission(s: SubmissionRow): Promise<void> {
   }
 }
 
-/** Load every persisted submission row (for cold-start hydration). Best-effort. */
-export async function loadAllSubmissionRows(): Promise<SubmissionRow[]> {
+/** A read of the stored submissions that tells "none" ([]) apart from a read that failed. */
+export type SubmissionRowsRead = { ok: true; rows: SubmissionRow[] } | { ok: false };
+
+/** Load every persisted submission row (for cold-start hydration). */
+export async function loadAllSubmissionRowsChecked(): Promise<SubmissionRowsRead> {
   const store = getInMemoryStore();
   if (store) {
-    return (store.selectMany(SUBMISSION_TABLE, {}, { perPage: 1_000_000 }).rows as unknown as DbRow[]).map(dbToRow);
+    const rows = store.selectMany(SUBMISSION_TABLE, {}, { perPage: 1_000_000 }).rows as unknown as DbRow[];
+    return { ok: true, rows: rows.map(dbToRow) };
   }
   try {
     const res = await db.query<DbRow>(
@@ -153,11 +157,17 @@ export async function loadAllSubmissionRows(): Promise<SubmissionRow[]> {
               submitted_at, reviewed_at, reviewed_by, review_note, perk_awarded, metadata
          FROM campaign_submissions_v2`,
     );
-    return res.rows.map(dbToRow);
+    return { ok: true, rows: res.rows.map(dbToRow) };
   } catch (e) {
     captureError(e, { source: "submissions.loadAll" });
-    return [];
+    return { ok: false };
   }
+}
+
+/** loadAllSubmissionRowsChecked, with a failed read answered as no submissions. */
+export async function loadAllSubmissionRows(): Promise<SubmissionRow[]> {
+  const read = await loadAllSubmissionRowsChecked();
+  return read.ok ? read.rows : [];
 }
 
 /** Test helper: drop the durable backing rows (no-op against real Postgres). */

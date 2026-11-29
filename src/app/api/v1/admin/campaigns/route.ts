@@ -8,9 +8,9 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, requireAuth, rateLimit, parseBody, getQuery, withTiming } from "../../_shared";
+import { ok, err, requireAuth, rateLimit, parseBody, getQuery, withTiming, serviceUnavailable } from "../../_shared";
 import { campaignManager } from "@/lib/campaign-state-machine";
-import { ensureCampaignLoaded, persistLifecycle } from "@/lib/campaign-state-machine/persist";
+import { ensureCampaignLoadedChecked, persistLifecycle } from "@/lib/campaign-state-machine/persist";
 import { audit } from "@/lib/audit-log";
 
 export const GET = withTiming(async (req: NextRequest) => {
@@ -25,7 +25,10 @@ export const GET = withTiming(async (req: NextRequest) => {
   const id = params.get("id");
   if (!id) return err("MISSING_FIELDS", "id query param required");
 
-  const lifecycle = await ensureCampaignLoaded(id);
+  // A read that failed is not "no such campaign": retry.
+  const read = await ensureCampaignLoadedChecked(id);
+  if (!read.ok) return serviceUnavailable("The campaign cannot be read right now. Retry shortly.");
+  const lifecycle = read.lifecycle;
   if (!lifecycle) return err("CAMPAIGN_NOT_FOUND", "Campaign not found", 404);
 
   return ok({ campaign: lifecycle });
@@ -55,8 +58,11 @@ export const POST = withTiming(async (req: NextRequest) => {
   }
 
   // Cold-start: load from durable storage so an admin can moderate a campaign
-  // the in-memory manager forgot after a redeploy.
-  const lifecycle = await ensureCampaignLoaded(body.campaignId);
+  // the in-memory manager forgot after a redeploy. A read that failed is not
+  // "no such campaign": retry.
+  const read = await ensureCampaignLoadedChecked(body.campaignId);
+  if (!read.ok) return serviceUnavailable("The campaign cannot be read right now. Retry shortly.");
+  const lifecycle = read.lifecycle;
   if (!lifecycle) return err("CAMPAIGN_NOT_FOUND", "Campaign not found", 404);
 
   const reason = body.reason ?? "Admin override";

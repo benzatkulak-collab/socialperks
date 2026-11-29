@@ -6,17 +6,22 @@
 //     baseUrl: "https://social-perks.example.com",
 //     apiKey: process.env.SOCIAL_PERKS_API_KEY,
 //   });
-//   const pricing = await sp.pricing.estimate({ actionId: "ig_post" });
+//   const pricing = await sp.pricing.estimate({ actionId: "ig_st" });
 //
 // All methods return parsed `data` payloads. On error, throws SocialPerksError.
 
 import {
   type Action,
   type ApiResponse,
-  type Campaign,
+  type CampaignPage,
+  type CampaignState,
+  type LaunchedCampaign,
+  type NewCampaign,
+  type NewSubmission,
   type PaginatedActions,
   type PricingEstimate,
   type SocialPerksConfig,
+  type Submission,
   SocialPerksError,
 } from "./types.js";
 
@@ -157,23 +162,26 @@ export class SocialPerks {
 
   /** Campaign management. Requires auth. */
   readonly campaigns = {
-    list: (params: { status?: Campaign["status"] } = {}): Promise<Campaign[]> =>
-      this.http.request<Campaign[]>("GET", "/campaigns", { query: params }),
+    /**
+     * A page of campaigns. An API key, or a business, gets its own business's;
+     * the founder gets every campaign; any other account gets active ones only.
+     */
+    list: (
+      params: { status?: CampaignState; businessId?: string; page?: number; perPage?: number } = {}
+    ): Promise<CampaignPage> =>
+      this.http.request<CampaignPage>("GET", "/campaigns", { query: params }),
 
-    create: (input: {
-      actionId: string;
-      platformId: string;
-      rewardType: Campaign["rewardType"];
-      rewardValue: number;
-    }): Promise<Campaign> =>
-      this.http.request<Campaign>("POST", "/campaigns", { body: input }),
+    /** Launch a campaign for your business. */
+    create: (input: NewCampaign): Promise<{ campaign: LaunchedCampaign }> =>
+      this.http.request<{ campaign: LaunchedCampaign }>("POST", "/campaigns", { body: input }),
   };
 
   /** Submission tracking. Requires auth. */
   readonly submissions = {
     list: (): Promise<unknown> => this.http.request<unknown>("GET", "/submissions"),
-    create: (input: { campaignId: string; proofUrl: string }): Promise<unknown> =>
-      this.http.request<unknown>("POST", "/submissions", { body: input }),
+    /** File proof of a completed action. With an API key, `customerEmail` names the customer. */
+    create: (input: NewSubmission): Promise<{ submission: Submission }> =>
+      this.http.request<{ submission: Submission }>("POST", "/submissions", { body: input }),
   };
 
   /** AI endpoints. Requires auth. */
