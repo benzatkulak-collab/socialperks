@@ -129,9 +129,8 @@ Both require a one-time human approval by design: an agent must never
 self-authorize writes or spend on a business's behalf without consent.
 
 **If a call answers `503 SERVICE_UNAVAILABLE` with `Retry-After`,** the
-server could not check your key yet (it was still loading its keys, or
-could not reach its database). Retry after that many seconds and keep the
-key: it was not rejected.
+server could not check your key yet (it could not reach its database in
+time). Retry after that many seconds and keep the key: it was not rejected.
 
 **Submitting proof with an API key:** an API key belongs to a business,
 and submits proof for that business's customers. Name the customer with

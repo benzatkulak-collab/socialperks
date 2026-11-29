@@ -22,8 +22,9 @@
  * nothing (REALTIME_EVENTS, see src/lib/realtime/switch.ts) or the caller may
  * receive no events (204 also tells an EventSource to stop reconnecting);
  * 401 not signed in; 503 with Retry-After when an API key or session token
- * could not be checked yet (this instance's keys or sessions have not
- * loaded); 403 asking for another business's events.
+ * could not be checked yet (the database did not answer in time, or this
+ * instance's sessions have not loaded); 403 asking for another business's
+ * events.
  *
  * Does NOT use withTiming — sets up a ReadableStream directly.
  */

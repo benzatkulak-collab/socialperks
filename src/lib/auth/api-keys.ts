@@ -6,35 +6,32 @@
  *   - prefix is 8 hex chars, indexed in the DB for fast lookup before hash compare.
  *   - random is 32 hex chars (128 bits of entropy from crypto.randomBytes(16)).
  *
- * Storage: SHA-256 hash of the full plaintext. We never store plaintext.
- * On verify, we look up by prefix (cheap), then constant-time compare hashes.
+ * Storage: the api_keys table holds the SHA-256 hash of each key's full
+ * plaintext; the plaintext is never stored. A key is found by its prefix
+ * (cheap, indexed), then its hash is compared in constant time.
  *
- * In-memory store today; swap to Postgres via the existing repo pattern when
- * DATABASE_URL is configured. The interface stays the same.
+ * The database is the record. Each serverless instance keeps the rows it has
+ * read in memory, because key checks are synchronous:
+ *   - a request carrying a key this instance holds no row for looks the key
+ *     up by its prefix first (loadApiKey, which waitForApiKeys in
+ *     src/app/api/v1/_shared.ts awaits);
+ *   - a row is trusted for API_KEY_TRUST_MS after it was read, and a request
+ *     carrying its key reads it again once it is API_KEY_RECHECK_MS old, so a
+ *     key revoked on any instance is refused on every other within 30 seconds;
+ *   - a new key may be handed out only once its row is written (createApiKey's
+ *     `saved`), and a revoke is made in the database before it is made here;
+ *   - the dashboard reads a business's keys from the database
+ *     (loadBusinessApiKeys).
+ * Without a database (dev, tests) memory is the only store and nothing is
+ * looked up.
  */
 
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { db, InMemoryConnection } from "@/lib/db/connection";
 import { audit } from "@/lib/audit-log";
 import { captureError } from "@/lib/monitoring";
 
 const usingDb = !(db instanceof InMemoryConnection);
-
-/**
- * Best-effort Postgres write — silently swallows errors. Used because
- * api-key mutations should never fail on DB hiccups; the in-memory cache
- * stays authoritative for the current process and the DB sync is a
- * durability nicety.
- */
-async function dbWrite(sql: string, params: unknown[]): Promise<void> {
-  if (!usingDb) return;
-  try {
-    await db.query(sql, params);
-  } catch (e) {
-    console.error("[api-keys] db write failed:", e instanceof Error ? e.message : e);
-  }
-}
-
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -58,9 +55,15 @@ export interface ApiKeyRecord {
   expiresAt: Date | null;
 }
 
-/** Internal storage type — adds the hash to ApiKeyRecord. */
+/** Internal storage type — adds the hash, and when the row was last known current. */
 interface StoredApiKey extends ApiKeyRecord {
   keyHash: string;
+  /**
+   * When this instance last knew this row to be what the database holds, in
+   * ms since the epoch: when it read the row, or wrote it itself. Infinity
+   * while this instance's own insert of the row is still in flight.
+   */
+  readAt: number;
 }
 
 /** Strip the keyHash field for public exposure. */
@@ -81,13 +84,25 @@ function stripHash(r: StoredApiKey): ApiKeyRecord {
   };
 }
 
-export interface NewApiKey {
+/** A key as generated, before it is saved. */
+export interface GeneratedApiKey {
   /** The full plaintext. ONLY returned at creation time, never stored. */
   plaintext: string;
   /** Public prefix (safe to display in UIs and logs). */
   prefix: string;
   /** Database record (without plaintext or hash). */
   record: ApiKeyRecord;
+}
+
+export interface NewApiKey extends GeneratedApiKey {
+  /**
+   * Resolves true once the key's row is in the database (at once with no
+   * database configured), false if it could not be written. A key that was
+   * not written has been withdrawn here too, and must not be handed out: no
+   * other instance could check it, and it would be gone once this one is
+   * replaced.
+   */
+  saved: Promise<boolean>;
 }
 
 // ─── Hashing & generation ───────────────────────────────────────────────────
@@ -130,7 +145,7 @@ export function generateApiKey(args: {
   env?: ApiKeyEnv;
   permissions?: string[];
   expiresAt?: Date | null;
-}): NewApiKey {
+}): GeneratedApiKey {
   const env: ApiKeyEnv = args.env ?? "live";
   const prefixBytes = randomBytes(4);
   const randomBytesBuf = randomBytes(16);
@@ -139,7 +154,9 @@ export function generateApiKey(args: {
   const plaintext = `sp_${env}_${prefix}_${random}`;
   // Hash is computed at persist time (in createApiKey) so unit tests that
   // exercise generateApiKey alone don't store anything.
-  const id = randomBytes(16).toString("hex");
+  // api_keys.id is a uuid column, which answers in this form: so one key has
+  // one id on every instance.
+  const id = randomUUID();
   const now = new Date();
   return {
     plaintext,
@@ -174,13 +191,27 @@ export function parseApiKey(plaintext: string): {
   return { env: m[1] as ApiKeyEnv, prefix: m[2], random: m[3] };
 }
 
-// ─── In-memory store (Postgres-ready interface) ─────────────────────────────
+const UUID_PATTERN = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
+
+/**
+ * A key id the way Postgres answers a uuid (lowercase, hyphenated), or null
+ * if it cannot be one. Keys made before ids were uuids had the same 32 hex
+ * digits without the hyphens, and the column holds them in this form too.
+ */
+function canonicalKeyId(id: string): string | null {
+  if (!UUID_PATTERN.test(id)) return null;
+  const hex = id.replace(/-/g, "").toLowerCase();
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// ─── This instance's copy of the rows ───────────────────────────────────────
 
 class ApiKeyStore {
   private byId = new Map<string, StoredApiKey>();
   private byPrefix = new Map<string, Set<string>>(); // prefix → Set<id>
 
-  insert(record: StoredApiKey): void {
+  /** Add a row, or replace this instance's copy of it. */
+  put(record: StoredApiKey): void {
     this.byId.set(record.id, record);
     let bucket = this.byPrefix.get(record.keyPrefix);
     if (!bucket) {
@@ -188,6 +219,15 @@ class ApiKeyStore {
       this.byPrefix.set(record.keyPrefix, bucket);
     }
     bucket.add(record.id);
+  }
+
+  remove(id: string): void {
+    const r = this.byId.get(id);
+    if (!r) return;
+    this.byId.delete(id);
+    const bucket = this.byPrefix.get(r.keyPrefix);
+    bucket?.delete(id);
+    if (bucket?.size === 0) this.byPrefix.delete(r.keyPrefix);
   }
 
   /** Find by prefix. Multiple records can share a prefix (8 hex chars = 4B
@@ -203,26 +243,12 @@ class ApiKeyStore {
     return out;
   }
 
-  listForBusiness(businessId: string): ApiKeyRecord[] {
-    const out: ApiKeyRecord[] = [];
-    for (const r of this.byId.values()) {
-      if (r.businessId === businessId) {
-        out.push(stripHash(r));
-      }
-    }
-    // Newest first.
-    return out.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  forBusiness(businessId: string): StoredApiKey[] {
+    return [...this.byId.values()].filter((r) => r.businessId === businessId);
   }
 
   get(id: string): StoredApiKey | null {
     return this.byId.get(id) ?? null;
-  }
-
-  setActive(id: string, active: boolean): boolean {
-    const r = this.byId.get(id);
-    if (!r) return false;
-    r.active = active;
-    return true;
   }
 
   touchLastUsed(id: string, now: Date = new Date()): void {
@@ -239,82 +265,10 @@ class ApiKeyStore {
 
 const store = new ApiKeyStore();
 
-// ─── Public API ─────────────────────────────────────────────────────────────
-
-/**
- * Persist a fresh API key. Returns the same NewApiKey object passed in.
- * Called by the create-key route after generating.
- *
- * Writes to the in-memory cache synchronously (so the calling request
- * sees the new key immediately) AND to Postgres in the background
- * (so the key survives cold starts).
- */
-export function persistApiKey(input: NewApiKey): void {
-  const stored: StoredApiKey = { ...input.record, keyHash: hashApiKey(input.plaintext) };
-  store.insert(stored);
-  // Fire-and-forget DB write. If it fails, we still have the in-memory
-  // copy and will retry hydration on next process boot.
-  void dbWrite(
-    `INSERT INTO api_keys (id, business_id, agent_name, key_hash, key_prefix, permissions, active, last_used_at, expires_at, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
-     ON CONFLICT (id) DO NOTHING`,
-    [
-      stored.id,
-      stored.businessId,
-      stored.agentName,
-      stored.keyHash,
-      stored.keyPrefix,
-      stored.permissions,
-      stored.active,
-      stored.lastUsedAt,
-      stored.expiresAt,
-      stored.createdAt,
-    ]
-  );
-}
-
-/**
- * High-level helper: generate + persist, return the NewApiKey for the caller
- * to surface to the user. Plaintext is in `result.plaintext` and MUST be
- * shown only once at creation.
- */
-export function createApiKey(args: {
-  businessId: string;
-  agentName: string;
-  env?: ApiKeyEnv;
-  permissions?: string[];
-  expiresAt?: Date | null;
-}): NewApiKey {
-  const created = generateApiKey(args);
-  persistApiKey(created);
-  audit({
-    action: "api_key.created",
-    actor: `business:${args.businessId}`,
-    businessId: args.businessId,
-    resourceId: created.record.id,
-    ok: true,
-    meta: { agentName: args.agentName, permissions: args.permissions ?? [] },
-  });
-  return created;
-}
-
-/**
- * Verify an `x-api-key` header value. Returns the matching record or null.
- *
- * Steps:
- *   1. Parse the plaintext format (rejects garbage without DB hit).
- *   2. Look up candidates by prefix (single index hit).
- *   3. Constant-time compare each candidate's hash to the plaintext's hash.
- *   4. Reject inactive / expired keys.
- *   5. Update lastUsedAt (debounced to once per minute per key).
- */
-export function verifyApiKey(plaintext: string): ApiKeyRecord | null {
-  const parsed = parseApiKey(plaintext);
-  if (!parsed) return null;
-
-  const candidates = store.findByPrefix(parsed.prefix);
+/** The row this key's hash matches, among the rows this instance holds under its prefix. */
+function findHeld(plaintext: string, prefix: string): StoredApiKey | null {
+  const candidates = store.findByPrefix(prefix);
   if (candidates.length === 0) return null;
-
   const incomingHash = hashApiKey(plaintext);
   let match: StoredApiKey | null = null;
   for (const c of candidates) {
@@ -324,15 +278,354 @@ export function verifyApiKey(plaintext: string): ApiKeyRecord | null {
       // for matched-prefix-but-wrong-key vs matched-everything cases.
     }
   }
+  return match;
+}
+
+/** Revoked or expired: no later read of the row can let the key in again. */
+function isFinal(r: StoredApiKey, now: number): boolean {
+  return !r.active || (r.expiresAt !== null && r.expiresAt.getTime() <= now);
+}
+
+// ─── How long an answer from the database holds ─────────────────────────────
+
+/**
+ * A row this instance read longer ago than this is not trusted: it may have
+ * been revoked since, on another instance. verifyApiKey does not let its key
+ * in until the row is read again.
+ */
+const API_KEY_TRUST_MS = 30_000;
+
+/**
+ * A request carrying a key reads its row again once the row is this old: a
+ * little before API_KEY_TRUST_MS, so the request's own checks, which follow
+ * within moments, still find the row current.
+ */
+const API_KEY_RECHECK_MS = 25_000;
+
+/**
+ * Once the database has answered that it holds no key under a prefix, keys
+ * under that prefix are refused without asking again for this long. New keys
+ * get new random prefixes, so this only spares the database a key that does
+ * not exist.
+ */
+const UNKNOWN_KEY_RECHECK_MS = 5 * 60_000;
+
+/**
+ * Lookups for keys this instance holds no row for, the only kind a made-up
+ * key can cause: at most this many at once, then UNKNOWN_KEY_LOOKUPS_PER_SECOND.
+ * Past that a key is not looked up, and its request is told to retry.
+ */
+const UNKNOWN_KEY_LOOKUP_BURST = 10;
+const UNKNOWN_KEY_LOOKUPS_PER_SECOND = 1;
+
+/**
+ * After a failed read, how long before another may start. A request refused
+ * meanwhile is told to retry after the same time (Retry-After).
+ */
+export const API_KEYS_RETRY_AFTER_MS = 5_000;
+
+/**
+ * A query that has not answered by then counts as failed. The database
+ * connection has a connect timeout but no statement timeout, so a query can
+ * hang; without this, its prefix would never be looked up again.
+ */
+const API_KEYS_QUERY_TIMEOUT_MS = 10_000;
+
+/**
+ * The same for a save or a revoke, which a person waits on. Shorter, so the
+ * route answers 503 with Retry-After before the platform ends the function
+ * (Netlify's default limit is 10 seconds). A write given up on may still
+ * commit later: a revoke is safe to repeat, and a key whose save was given
+ * up on was never handed out.
+ */
+const API_KEYS_WRITE_TIMEOUT_MS = 5_000;
+
+/** `work`, failed if it has not settled within `ms`. */
+function withinTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gaveUp = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`api_keys query did not answer within ${ms} ms`)), ms);
+    // Never keep a process alive just to give up on a query.
+    (timer as { unref?: () => void }).unref?.();
+  });
+  return Promise.race([work, gaveUp]).finally(() => clearTimeout(timer));
+}
+
+// ─── Reading rows from the database ─────────────────────────────────────────
+
+/** Every query here selects these columns. */
+const KEY_COLUMNS =
+  "id, business_id, agent_name, key_hash, key_prefix, permissions, active, last_used_at, expires_at, created_at";
+
+interface KeyRow {
+  id: string;
+  business_id: string;
+  agent_name: string;
+  key_hash: string;
+  key_prefix: string;
+  permissions: string[] | null;
+  active: boolean;
+  last_used_at: string | Date | null;
+  expires_at: string | Date | null;
+  created_at: string | Date;
+}
+
+function fromRow(r: KeyRow, readAt: number, held: StoredApiKey | null): StoredApiKey {
+  const lastUsed = r.last_used_at ? new Date(r.last_used_at) : null;
+  const heldUse = held?.lastUsedAt ?? null;
+  return {
+    id: canonicalKeyId(r.id) ?? r.id,
+    businessId: r.business_id,
+    agentName: r.agent_name,
+    keyHash: r.key_hash,
+    keyPrefix: r.key_prefix,
+    // Not stored; the plaintext's own "live"/"test" is cosmetic.
+    env: held?.env ?? "live",
+    permissions: r.permissions ?? [],
+    active: r.active,
+    // Use is counted in this instance's memory only, so keep its count if newer.
+    lastUsedAt: heldUse && (!lastUsed || heldUse > lastUsed) ? heldUse : lastUsed,
+    createdAt: new Date(r.created_at),
+    expiresAt: r.expires_at ? new Date(r.expires_at) : null,
+    readAt,
+  };
+}
+
+/**
+ * Make this instance's copy of some rows what the database answered. `held`
+ * is every row this instance holds in the query's scope (a prefix, or a
+ * business), and `rows` the answer to a query sent at `readAt`. A row this
+ * instance wrote or read since `readAt` (in the same millisecond included) may
+ * be newer than the answer, and is kept: a revoke made here while the query
+ * was out must not be undone by it. A row the answer lacks is no longer in the
+ * database, and is dropped.
+ */
+function applyAnswer(held: StoredApiKey[], rows: KeyRow[], readAt: number): void {
+  const answered = new Map<string, KeyRow>();
+  for (const r of rows) answered.set(canonicalKeyId(r.id) ?? r.id, r);
+  for (const h of held) {
+    if (h.readAt < readAt && !answered.has(h.id)) store.remove(h.id);
+  }
+  for (const [id, r] of answered) {
+    const h = store.get(id);
+    if (h && h.readAt >= readAt) continue;
+    store.put(fromRow(r, readAt, h));
+  }
+}
+
+/** When the database last answered a lookup for each prefix, oldest first. */
+const prefixAnsweredAt = new Map<string, number>();
+
+function noteAnswered(prefix: string, at: number): void {
+  prefixAnsweredAt.delete(prefix);
+  prefixAnsweredAt.set(prefix, at);
+  // Forget answers too old to use, so made-up prefixes cannot pile up here.
+  const now = Date.now();
+  for (const [p, t] of prefixAnsweredAt) {
+    if (now - t < UNKNOWN_KEY_RECHECK_MS) break;
+    prefixAnsweredAt.delete(p);
+  }
+}
+
+function answeredRecently(prefix: string, now: number): boolean {
+  const at = prefixAnsweredAt.get(prefix);
+  return at !== undefined && now - at < UNKNOWN_KEY_RECHECK_MS;
+}
+
+let lookupTokens = UNKNOWN_KEY_LOOKUP_BURST;
+let lookupTokensAt = Date.now();
+
+function takeLookupToken(now: number): boolean {
+  const refill = (Math.max(0, now - lookupTokensAt) / 1000) * UNKNOWN_KEY_LOOKUPS_PER_SECOND;
+  lookupTokens = Math.min(UNKNOWN_KEY_LOOKUP_BURST, lookupTokens + refill);
+  lookupTokensAt = now;
+  if (lookupTokens < 1) return false;
+  lookupTokens -= 1;
+  return true;
+}
+
+/** The lookup in flight for each prefix, shared by every request that needs it. */
+const lookups = new Map<string, Promise<void>>();
+let lastFailedAt = Number.NEGATIVE_INFINITY;
+
+async function lookUpPrefix(prefix: string): Promise<void> {
+  const readAt = Date.now();
+  try {
+    const result = await withinTimeout(
+      db.query<KeyRow>(`SELECT ${KEY_COLUMNS} FROM api_keys WHERE key_prefix = $1`, [prefix]),
+      API_KEYS_QUERY_TIMEOUT_MS,
+    );
+    applyAnswer(store.findByPrefix(prefix), result.rows.filter((r) => r.key_prefix === prefix), readAt);
+    noteAnswered(prefix, readAt);
+  } catch (e) {
+    lastFailedAt = Date.now();
+    captureError(e, { source: "api-keys.lookup" });
+  }
+}
+
+/**
+ * Make sure this instance can check `plaintext`: look the key up if this
+ * instance holds no row for it, or read its row again once the row is
+ * API_KEY_RECHECK_MS old. Never rejects. If the database cannot answer, the
+ * key stays unchecked (apiKeyNotYetCheckable), and a route that refuses its
+ * request answers 503 with Retry-After rather than 401. Does nothing without
+ * a database, or for a key that could never be valid.
+ *
+ * Made-up keys cannot cost a query each: a prefix the database had no key
+ * under is not looked up again for UNKNOWN_KEY_RECHECK_MS, and lookups for
+ * keys this instance holds no row for are capped (UNKNOWN_KEY_LOOKUP_BURST,
+ * then UNKNOWN_KEY_LOOKUPS_PER_SECOND). A key in use costs a read every
+ * API_KEY_RECHECK_MS on each instance that sees it, and only while requests
+ * carry it.
+ */
+export function loadApiKey(plaintext: string): Promise<void> {
+  if (!usingDb) return Promise.resolve();
+  const parsed = parseApiKey(plaintext);
+  if (!parsed) return Promise.resolve();
+  const now = Date.now();
+  const held = findHeld(plaintext, parsed.prefix);
+  if (held) {
+    if (isFinal(held, now) || now - held.readAt < API_KEY_RECHECK_MS) return Promise.resolve();
+  } else if (answeredRecently(parsed.prefix, now)) {
+    return Promise.resolve();
+  }
+  const pending = lookups.get(parsed.prefix);
+  if (pending) return pending;
+  if (now - lastFailedAt < API_KEYS_RETRY_AFTER_MS) return Promise.resolve();
+  if (!held && !takeLookupToken(now)) return Promise.resolve();
+  const lookup = lookUpPrefix(parsed.prefix).finally(() => lookups.delete(parsed.prefix));
+  lookups.set(parsed.prefix, lookup);
+  return lookup;
+}
+
+/**
+ * Read a business's keys from the database into this instance, so its key
+ * list, revoke and agent activity see the keys made and revoked on every
+ * instance. True once read (at once with no database); false if the database
+ * could not be read.
+ */
+export async function loadBusinessApiKeys(businessId: string): Promise<boolean> {
+  if (!usingDb) return true;
+  const readAt = Date.now();
+  try {
+    const result = await withinTimeout(
+      db.query<KeyRow>(`SELECT ${KEY_COLUMNS} FROM api_keys WHERE business_id = $1`, [businessId]),
+      API_KEYS_QUERY_TIMEOUT_MS,
+    );
+    applyAnswer(store.forBusiness(businessId), result.rows.filter((r) => r.business_id === businessId), readAt);
+    return true;
+  } catch (e) {
+    captureError(e, { source: "api-keys.business" });
+    return false;
+  }
+}
+
+// ─── Public API ─────────────────────────────────────────────────────────────
+
+/**
+ * Save a fresh API key: into this instance at once, and into Postgres.
+ * Resolves true once the row is written; false (and the key withdrawn here
+ * too) if it could not be.
+ */
+export async function persistApiKey(input: GeneratedApiKey): Promise<boolean> {
+  const stored: StoredApiKey = {
+    ...input.record,
+    keyHash: hashApiKey(input.plaintext),
+    // This instance's own write in flight: newer than any answer a lookup brings back meanwhile.
+    readAt: Number.POSITIVE_INFINITY,
+  };
+  store.put(stored);
+  if (!usingDb) {
+    stored.readAt = Date.now();
+    return true;
+  }
+  try {
+    await withinTimeout(
+      db.query(
+        `INSERT INTO api_keys (id, business_id, agent_name, key_hash, key_prefix, permissions, active, last_used_at, expires_at, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          stored.id,
+          stored.businessId,
+          stored.agentName,
+          stored.keyHash,
+          stored.keyPrefix,
+          stored.permissions,
+          stored.active,
+          stored.lastUsedAt,
+          stored.expiresAt,
+          stored.createdAt,
+        ],
+      ),
+      API_KEYS_WRITE_TIMEOUT_MS,
+    );
+    stored.readAt = Date.now();
+    return true;
+  } catch (e) {
+    store.remove(stored.id);
+    captureError(e, { source: "api-keys.save" });
+    return false;
+  }
+}
+
+/**
+ * High-level helper: generate + persist, return the NewApiKey for the caller
+ * to surface to the user. Plaintext is in `result.plaintext` and MUST be
+ * shown only once at creation, and only once `result.saved` is true.
+ */
+export function createApiKey(args: {
+  businessId: string;
+  agentName: string;
+  env?: ApiKeyEnv;
+  permissions?: string[];
+  expiresAt?: Date | null;
+}): NewApiKey {
+  const created = generateApiKey(args);
+  const saved = persistApiKey(created).then((ok) => {
+    audit({
+      action: "api_key.created",
+      actor: `business:${args.businessId}`,
+      businessId: args.businessId,
+      resourceId: created.record.id,
+      ok,
+      meta: { agentName: args.agentName, permissions: args.permissions ?? [] },
+    });
+    return ok;
+  });
+  return { ...created, saved };
+}
+
+/**
+ * Verify an `x-api-key` header value. Returns the matching record or null.
+ *
+ * Steps:
+ *   1. Parse the plaintext format (rejects garbage without DB hit).
+ *   2. Look up candidates by prefix among the rows this instance holds.
+ *   3. Constant-time compare each candidate's hash to the plaintext's hash.
+ *   4. Reject inactive / expired keys, and a row not read within
+ *      API_KEY_TRUST_MS.
+ *   5. Update lastUsedAt (debounced to once per minute per key).
+ *
+ * Synchronous: it reads only this instance's rows. A request carrying a key
+ * has them read first (loadApiKey).
+ */
+export function verifyApiKey(plaintext: string): ApiKeyRecord | null {
+  const parsed = parseApiKey(plaintext);
+  if (!parsed) return null;
+
+  const match = findHeld(plaintext, parsed.prefix);
   if (!match) return null;
-  if (!match.active) return null;
-  if (match.expiresAt && match.expiresAt.getTime() <= Date.now()) return null;
+  const nowMs = Date.now();
+  if (isFinal(match, nowMs)) return null;
+  // Not read for a while: it may since have been revoked on another instance.
+  if (usingDb && nowMs - match.readAt >= API_KEY_TRUST_MS) return null;
 
   // Debounced last-used update — every 60s max per key. Mutate in place so
   // the next verify() sees the updated timestamp without a re-fetch.
   const last = match.lastUsedAt?.getTime() ?? 0;
-  if (Date.now() - last > 60_000) {
-    const now = new Date();
+  if (nowMs - last > 60_000) {
+    const now = new Date(nowMs);
     store.touchLastUsed(match.id, now);
     match.lastUsedAt = now;
   }
@@ -340,162 +633,82 @@ export function verifyApiKey(plaintext: string): ApiKeyRecord | null {
   return stripHash(match);
 }
 
+/**
+ * The business's keys this instance holds, newest first. Read them from the
+ * database first (loadBusinessApiKeys) for a list that includes the keys
+ * made and revoked on other instances.
+ */
 export function listApiKeysForBusiness(businessId: string): ApiKeyRecord[] {
-  return store.listForBusiness(businessId);
+  return store
+    .forBusiness(businessId)
+    .map(stripHash)
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 }
 
 /**
- * Revoke (soft-delete) a key. Returns true if revoked, false if not found
- * or if the caller doesn't own the key.
- *
- * Writes through to Postgres so the revocation survives cold starts
- * (otherwise a revoked key would silently come back live on next deploy).
+ * Revoke (soft-delete) a key: in Postgres first, then here, so the revoke
+ * holds on every instance and survives this one. Resolves true if the key is
+ * now revoked (it may have been already), false if no key with that id
+ * belongs to the business. Rejects if the database did not confirm the write
+ * (it failed, or did not answer within API_KEYS_WRITE_TIMEOUT_MS and may yet
+ * commit): the caller must not say the key was revoked, and asking again is
+ * safe.
  */
-export function revokeApiKey(args: { id: string; businessId: string }): boolean {
-  const record = store.get(args.id);
-  if (!record) return false;
-  if (record.businessId !== args.businessId) return false;
-  const ok = store.setActive(args.id, false);
-  if (ok) {
-    void dbWrite(
-      `UPDATE api_keys SET active = false, updated_at = now() WHERE id = $1 AND business_id = $2`,
-      [args.id, args.businessId]
+export async function revokeApiKey(args: { id: string; businessId: string }): Promise<boolean> {
+  const id = canonicalKeyId(args.id);
+  if (!id) return false;
+  if (!usingDb) {
+    const held = store.get(id);
+    if (!held || held.businessId !== args.businessId) return false;
+    held.active = false;
+    held.readAt = Date.now();
+  } else {
+    const result = await withinTimeout(
+      db.query<KeyRow>(
+        `UPDATE api_keys SET active = false, updated_at = now() WHERE id = $1 AND business_id = $2 RETURNING ${KEY_COLUMNS}`,
+        [id, args.businessId],
+      ),
+      API_KEYS_WRITE_TIMEOUT_MS,
     );
-    audit({
-      action: "api_key.revoked",
-      actor: `business:${args.businessId}`,
-      businessId: args.businessId,
-      resourceId: args.id,
-      ok: true,
-    });
+    const row = result.rows[0];
+    if (!row) return false;
+    store.put(fromRow(row, Date.now(), store.get(id)));
   }
-  return ok;
-}
-
-/**
- * Load ALL active api_keys from Postgres into the in-memory cache. True once
- * the cache holds them (always, with no database configured); false if the
- * query failed.
- *
- * A row for a key the cache already holds is skipped: this instance made or
- * changed that key itself, so its copy is at least as new as the row, which
- * may have been read before a revoke made here.
- */
-async function hydrateFromDb(): Promise<boolean> {
-  if (!usingDb) return true;
-  try {
-    const result = await db.query<{
-      id: string; business_id: string; agent_name: string; key_hash: string;
-      key_prefix: string; permissions: string[]; active: boolean;
-      last_used_at: string | null; expires_at: string | null;
-      created_at: string;
-    }>(
-      `SELECT id, business_id, agent_name, key_hash, key_prefix, permissions, active, last_used_at, expires_at, created_at
-       FROM api_keys WHERE active = true`
-    );
-    for (const r of result.rows) {
-      if (store.get(r.id)) continue;
-      store.insert({
-        id: r.id,
-        businessId: r.business_id,
-        agentName: r.agent_name,
-        keyHash: r.key_hash,
-        keyPrefix: r.key_prefix,
-        env: "live",
-        permissions: r.permissions ?? [],
-        active: r.active,
-        lastUsedAt: r.last_used_at ? new Date(r.last_used_at) : null,
-        createdAt: new Date(r.created_at),
-        expiresAt: r.expires_at ? new Date(r.expires_at) : null,
-      });
-    }
-    return true;
-  } catch (e) {
-    captureError(e, { source: "api-keys.hydrate" });
-    return false;
-  }
-}
-
-/**
- * After a failed load, how long before another may start. A request refused
- * meanwhile is told to retry after the same time (Retry-After).
- */
-export const API_KEYS_RETRY_AFTER_MS = 5_000;
-
-/**
- * A load that has not answered by then counts as failed. The database
- * connection has a connect timeout but no statement timeout, so a query can
- * hang; without this, that instance would hold every key request and then
- * answer 503 until it was replaced.
- */
-const API_KEYS_LOAD_TIMEOUT_MS = 10_000;
-
-// True once the cache holds every active key in the database (from the
-// start, with no database configured).
-let keysLoaded = !usingDb;
-// The load in progress, or the one that succeeded. A failed load is dropped,
-// and the next starts no sooner than API_KEYS_RETRY_AFTER_MS later, so a
-// database that is down is not queried again by every key request.
-let _hydratePromise: Promise<boolean> | null = null;
-let lastFailedAt = Number.NEGATIVE_INFINITY;
-
-/** hydrateFromDb, counted as failed if it has not answered within API_KEYS_LOAD_TIMEOUT_MS. */
-function hydrateWithinTimeout(): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const gaveUp = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), API_KEYS_LOAD_TIMEOUT_MS);
-    // Never keep a process alive just to give up on a load.
-    (timer as { unref?: () => void }).unref?.();
+  audit({
+    action: "api_key.revoked",
+    actor: `business:${args.businessId}`,
+    businessId: args.businessId,
+    resourceId: id,
+    ok: true,
   });
-  return Promise.race([hydrateFromDb(), gaveUp]).finally(() => clearTimeout(timer));
-}
-
-function ensureHydrated(): Promise<boolean> {
-  if (_hydratePromise) return _hydratePromise;
-  if (Date.now() - lastFailedAt < API_KEYS_RETRY_AFTER_MS) return Promise.resolve(false);
-  _hydratePromise = hydrateWithinTimeout().then((loaded) => {
-    if (loaded) {
-      keysLoaded = true;
-    } else {
-      lastFailedAt = Date.now();
-      _hydratePromise = null;
-    }
-    return loaded;
-  });
-  return _hydratePromise;
-}
-// Start loading when this module loads, so the keys are usually in memory
-// before the first key request arrives.
-void ensureHydrated();
-
-/**
- * Wait until this instance's cache holds every active key in the database.
- * Resolves false if that load failed (or failed within the last
- * API_KEYS_RETRY_AFTER_MS); a later call tries again.
- *
- * verifyApiKey stays synchronous and reads only the cache, so on a cold
- * instance it cannot see a key until this has resolved: a request that
- * carries a key awaits it first (waitForCredentials, src/app/api/v1/_shared.ts).
- */
-export function apiKeysLoaded(): Promise<boolean> {
-  return ensureHydrated();
+  return true;
 }
 
 /**
- * True when this key cannot be checked yet: it is well-formed, this
- * instance does not hold it (not even as revoked or expired), and the
- * database's keys have not loaded. It may well be valid, so a request
- * refused for want of it should be told to retry, not that it is invalid.
+ * True when this key cannot be checked yet: it is well-formed, a database is
+ * configured, and this instance has no current answer for it. Either it
+ * holds no row for the key and the database has not said lately that there
+ * is none, or it holds the key's row as live but has not read it within
+ * API_KEY_TRUST_MS. The key may well be valid, so a request refused for want
+ * of it should be told to retry, not that it is invalid. A key whose row is
+ * revoked or expired is answered: refused.
  */
 export function apiKeyNotYetCheckable(plaintext: string): boolean {
-  if (keysLoaded) return false;
+  if (!usingDb) return false;
   const parsed = parseApiKey(plaintext);
   if (!parsed) return false;
-  const incomingHash = hashApiKey(plaintext);
-  return !store.findByPrefix(parsed.prefix).some((c) => compareKeyHashes(c.keyHash, incomingHash));
+  const now = Date.now();
+  const held = findHeld(plaintext, parsed.prefix);
+  if (held) return !isFinal(held, now) && now - held.readAt >= API_KEY_TRUST_MS;
+  return !answeredRecently(parsed.prefix, now);
 }
 
 /** Test helper. Do not call from production code. */
 export function _resetApiKeyStore(): void {
   store._reset();
+  prefixAnsweredAt.clear();
+  lookups.clear();
+  lookupTokens = UNKNOWN_KEY_LOOKUP_BURST;
+  lookupTokensAt = Date.now();
+  lastFailedAt = Number.NEGATIVE_INFINITY;
 }

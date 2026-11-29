@@ -529,6 +529,101 @@ const inMemoryMigrations: Array<{
   duration_ms: number | null;
 }> = [];
 
+// ─── Changes to existing tables ─────────────────────────────────────────────
+
+/**
+ * api_keys.business_id was a uuid with a foreign key to businesses (the first
+ * migrations made it so, and this schema did until 2026-11-29). The app's
+ * business ids are text (biz_<user id>) and businesses holds no row for them,
+ * so Postgres refused every API key the app tried to save. CREATE TABLE IF
+ * NOT EXISTS leaves an existing table as it is, so this changes the column in
+ * place, once: it takes a lock on the table (waiting 5 seconds at most) and
+ * checks the column again under it, so instances starting together change it
+ * once and the rest find it done. The foreign key goes. The table's
+ * row-security policies, which Postgres will not let a column type change
+ * run under, are dropped and re-created as they were.
+ *
+ * It does nothing where the column is already text, or where api_keys does
+ * not exist yet (a new database gets the column as text from the schema).
+ */
+const API_KEYS_BUSINESS_ID_TO_TEXT = `
+DO $api_keys_business_id$
+DECLARE
+  fk_name text;
+  pol record;
+  policy_names text[] := ARRAY[]::text[];
+  policy_ddl text[] := ARRAY[]::text[];
+  stmt text;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_attribute
+     WHERE attrelid = to_regclass('api_keys') AND attname = 'business_id'
+       AND NOT attisdropped AND atttypid = 'uuid'::regtype
+  ) THEN
+    RETURN;
+  END IF;
+
+  PERFORM set_config('lock_timeout', '5s', true);
+  LOCK TABLE api_keys IN ACCESS EXCLUSIVE MODE;
+
+  -- Again, under the lock: another instance may have changed it while this one waited.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_attribute
+     WHERE attrelid = 'api_keys'::regclass AND attname = 'business_id'
+       AND NOT attisdropped AND atttypid = 'uuid'::regtype
+  ) THEN
+    RETURN;
+  END IF;
+
+  FOR fk_name IN
+    SELECT con.conname
+      FROM pg_constraint con
+      JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = ANY (con.conkey)
+     WHERE con.conrelid = 'api_keys'::regclass AND con.contype = 'f' AND att.attname = 'business_id'
+  LOOP
+    EXECUTE format('ALTER TABLE api_keys DROP CONSTRAINT %I', fk_name);
+  END LOOP;
+
+  FOR pol IN
+    SELECT policyname, permissive, roles, cmd, qual, with_check
+      FROM pg_policies
+     WHERE schemaname = current_schema() AND tablename = 'api_keys'
+  LOOP
+    policy_names := policy_names || pol.policyname::text;
+    policy_ddl := policy_ddl || format(
+      'CREATE POLICY %I ON api_keys AS %s FOR %s TO %s%s%s',
+      pol.policyname, pol.permissive, pol.cmd,
+      (SELECT string_agg(CASE WHEN r = 'public' THEN 'PUBLIC' ELSE quote_ident(r) END, ', ')
+         FROM unnest(pol.roles) AS r),
+      CASE WHEN pol.qual IS NULL THEN '' ELSE ' USING (' || pol.qual || ')' END,
+      CASE WHEN pol.with_check IS NULL THEN '' ELSE ' WITH CHECK (' || pol.with_check || ')' END);
+  END LOOP;
+
+  FOREACH stmt IN ARRAY policy_names LOOP
+    EXECUTE format('DROP POLICY %I ON api_keys', stmt);
+  END LOOP;
+
+  ALTER TABLE api_keys ALTER COLUMN business_id TYPE text USING business_id::text;
+
+  FOREACH stmt IN ARRAY policy_ddl LOOP
+    EXECUTE stmt;
+  END LOOP;
+END
+$api_keys_business_id$;
+`;
+
+/**
+ * Change an existing api_keys.business_id from uuid to text (see
+ * API_KEYS_BUSINESS_ID_TO_TEXT). A statement of its own, outside the schema
+ * transaction: there, every statement reads the database as it was when the
+ * transaction began, so the check under the lock could not see another
+ * instance's change.
+ */
+export async function changeApiKeysBusinessIdToText(conn: DatabaseConnection = db): Promise<void> {
+  if (conn instanceof InMemoryConnection) return;
+  await conn.query(API_KEYS_BUSINESS_ID_TO_TEXT);
+}
+
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 export interface MigrationResult {
@@ -580,6 +675,11 @@ export async function runMigrations(
         skipped: true,
       };
     }
+
+    // Before the schema: an existing api_keys table may still hold
+    // business_id as a uuid. If this fails, the schema is not recorded as
+    // applied, so the next start tries both again.
+    await changeApiKeysBusinessIdToText(conn);
 
     const ddl = generateSQL();
 
