@@ -68,7 +68,11 @@ export const GET = withTiming(async (req: NextRequest) => {
   // embedded widget doesn't render empty (breaking the funnel) after a redeploy.
   // If that read failed, an empty widget would say the business offers nothing: retry.
   if (!(await ensureBusinessCampaignsLoaded(businessId))) {
-    return serviceUnavailable("Campaigns cannot be read right now. Retry shortly.", corsHeaders());
+    // Never cached: a retry must reach the server, not a copy of this answer.
+    return serviceUnavailable("Campaigns cannot be read right now. Retry shortly.", {
+      ...corsHeaders(),
+      "Cache-Control": "no-store",
+    });
   }
   const allCampaigns = campaignManager.listByBusiness(businessId);
   const activeCampaigns = allCampaigns.filter((c) => c.state === "active");

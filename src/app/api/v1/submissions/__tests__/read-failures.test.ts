@@ -11,7 +11,7 @@
  * are made up.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
 
 const { dbQuery } = vi.hoisted(() => ({ dbQuery: vi.fn() }));
@@ -195,6 +195,20 @@ beforeEach(() => {
   clearSubmissions();
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** How many times each read has gone to the database. */
+const readsOf = (table: RegExp) =>
+  dbQuery.mock.calls.filter(([sql]) => /^\s*select/i.test(String(sql)) && table.test(String(sql))).length;
+
+/** Past the Retry-After a failed read set (5 seconds). */
+function afterRetryAfter(): void {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + 5_000);
+}
+
 // ─── GET /api/v1/submissions ────────────────────────────────────────────────
 
 describe("GET /api/v1/submissions when a read fails", () => {
@@ -215,13 +229,23 @@ describe("GET /api/v1/submissions when a read fails", () => {
     await expectRetryLater(await list(""));
   });
 
-  it("reads the business's campaigns again on the next request", async () => {
+  it("reads the business's campaigns again once Retry-After has passed", async () => {
     reads.businessCampaigns = fails;
     reads.submissions = () => [storedSubmissionRow()];
     await list("");
 
     reads.businessCampaigns = () => [campaignRow()];
+    afterRetryAfter();
     expect(await listedIds(await list(""))).toEqual([STORED]);
+  });
+
+  it("does not read the business's campaigns again before Retry-After has passed", async () => {
+    reads.businessCampaigns = fails;
+    await list("");
+    reads.businessCampaigns = () => [campaignRow()];
+
+    await expectRetryLater(await list(""));
+    expect(readsOf(/where business_id = /i)).toBe(1);
   });
 
   it.each([
@@ -238,13 +262,24 @@ describe("GET /api/v1/submissions when a read fails", () => {
     await expectRetryLater(await list(""));
   });
 
-  it("reads the stored submissions again on the next request", async () => {
+  it("reads the stored submissions again once Retry-After has passed", async () => {
     reads.businessCampaigns = () => [campaignRow()];
     reads.submissions = fails;
     await list("");
 
     reads.submissions = () => [storedSubmissionRow()];
+    afterRetryAfter();
     expect(await listedIds(await list(""))).toEqual([STORED]);
+  });
+
+  it("does not read the stored submissions again before Retry-After has passed", async () => {
+    reads.businessCampaigns = () => [campaignRow()];
+    reads.submissions = fails;
+    await list("");
+    reads.submissions = () => [storedSubmissionRow()];
+
+    await expectRetryLater(await list(""));
+    expect(readsOf(/from campaign_submissions_v2/i)).toBe(1);
   });
 });
 

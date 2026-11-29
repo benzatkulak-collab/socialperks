@@ -659,6 +659,15 @@ export function toApiSubmission(submission: Submission): CampaignSubmission {
 let _hydrationPromise: Promise<boolean> | null = null;
 
 /**
+ * After the stored submissions could not be read, how long before they are
+ * read again. Meanwhile hydrateSubmissions resolves false at once, so a
+ * database that is down is not sent this whole-table read by every request.
+ * Routes answer with Retry-After for the same time.
+ */
+export const SUBMISSIONS_RETRY_AFTER_MS = 5_000;
+let _hydrationFailedAt = Number.NEGATIVE_INFINITY;
+
+/**
  * Load all persisted submissions into the in-memory cache + indexes. Runs once
  * per process (cached promise). Resolves true once the cache holds them, false
  * when the read failed. On a failure: capture, clear the cached promise so a
@@ -669,11 +678,13 @@ let _hydrationPromise: Promise<boolean> | null = null;
  */
 export function hydrateSubmissions(): Promise<boolean> {
   if (_hydrationPromise) return _hydrationPromise;
+  if (Date.now() - _hydrationFailedAt < SUBMISSIONS_RETRY_AFTER_MS) return Promise.resolve(false);
   _hydrationPromise = (async () => {
     try {
       const read = await loadAllSubmissionRowsChecked();
       if (!read.ok) {
-        _hydrationPromise = null; // read again on the next call
+        _hydrationPromise = null; // read again once Retry-After has passed
+        _hydrationFailedAt = Date.now();
         return false;
       }
       for (const r of read.rows) {
@@ -692,6 +703,7 @@ export function hydrateSubmissions(): Promise<boolean> {
     } catch (e) {
       captureError(e, { source: "submissions.hydrate" });
       _hydrationPromise = null;
+      _hydrationFailedAt = Date.now();
       return false;
     }
   })();
@@ -714,6 +726,7 @@ export function clearStore(): void {
   campaignSubmissions.clear();
   clearSubmissionStore();
   _hydrationPromise = null;
+  _hydrationFailedAt = Number.NEGATIVE_INFINITY;
 }
 
 /**
@@ -725,4 +738,5 @@ export function __resetSubmissionsCacheForTests(): void {
   userSubmissions.clear();
   campaignSubmissions.clear();
   _hydrationPromise = null;
+  _hydrationFailedAt = Number.NEGATIVE_INFINITY;
 }

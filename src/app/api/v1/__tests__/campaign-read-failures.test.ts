@@ -12,7 +12,7 @@
  * are made up.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
 
 const { dbQuery } = vi.hoisted(() => ({ dbQuery: vi.fn() }));
@@ -150,6 +150,10 @@ beforeEach(() => {
   clearSubmissions();
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 // ─── One campaign ───────────────────────────────────────────────────────────
 
 describe("a route that reads one campaign, when that read fails", () => {
@@ -236,15 +240,28 @@ describe("a route that reads a business's campaigns, when that read fails", () =
     await expectRetryLater(await call());
   });
 
-  it.each(cases)("%s reads them again on the next request", async (_route, call) => {
+  it.each(cases)("%s reads them again once Retry-After has passed", async (_route, call) => {
     reads.businessCampaigns = fails;
     await call();
 
     reads.businessCampaigns = () => [campaignRow()];
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 5_000);
     const res = await call();
     expect(res.status).toBeLessThan(300);
     // The stored campaign is now in this instance's manager.
     expect(campaignManager.getState(CAMPAIGN)?.businessId).toBe(BIZ);
+  });
+});
+
+describe("the widget config's 503", () => {
+  it("is not cached, and still answers the embedding site", async () => {
+    reads.businessCampaigns = fails;
+    const res = await widgetConfig(request(`/api/v1/widget/config?businessId=${BIZ}`));
+
+    expect(res.status).toBe(503);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("access-control-allow-origin")).toBe("*");
   });
 });
 
