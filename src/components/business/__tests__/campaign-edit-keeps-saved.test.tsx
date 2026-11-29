@@ -14,7 +14,7 @@
  * the business's owner (CSRF token included), and then checks what the
  * server holds. All ids, names and emails here are made up.
  */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BusinessPortal } from "../portal";
@@ -127,18 +127,24 @@ afterEach(() => {
 
 /**
  * How GET /api/v1/campaigns answers: the real route, or, once a test switches
- * it, a refusal (the reload after a save fails) or nothing until released
- * (the owner is quicker than the reload).
+ * it, a refusal (the reload after a save fails), or the server as it was when
+ * asked, delivered only when the test releases it (a slow reload).
  */
 let campaignList: "real" | "refused" | "held" = "real";
 let releaseHeld: Array<() => void> = [];
 const listAnswer: Answer = (sent) => {
   if (campaignList === "refused") return errorWith(503, "UNAVAILABLE", "Try again in a moment")();
   if (campaignList === "held") {
-    return new Promise<Response>((resolve) => releaseHeld.push(() => resolve(realRoute(listCampaigns)(sent))));
+    const asked = realRoute(listCampaigns)(sent);
+    return new Promise<Response>((resolve) => releaseHeld.push(() => resolve(asked)));
   }
   return realRoute(listCampaigns)(sent);
 };
+
+/** Lets the answers just released reach the page. */
+function settle(): Promise<void> {
+  return act(() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
+}
 
 afterEach(() => {
   campaignList = "real";
@@ -271,6 +277,49 @@ describe("editing a campaign in the business portal", () => {
     await save();
 
     expect(campaignManager.getState(CAMPAIGN)?.completions.max).toBe(20);
+  });
+
+  it("keeps a newer limit when an older reload answers after it", async () => {
+    await openEditModal();
+    campaignList = "held";
+    // First save: the limit goes to 20, and its reload reads the server then.
+    fireEvent.change(screen.getByLabelText("Max Completions"), { target: { value: "20" } });
+    await save();
+    // Second save: 30, with its own reload.
+    fireEvent.click(screen.getByRole("button", { name: "Edit Morning Story Tag" }));
+    fireEvent.change(screen.getByLabelText("Max Completions"), { target: { value: "30" } });
+    await save();
+    await waitFor(() => expect(releaseHeld).toHaveLength(2));
+    // The newer reload answers first, the older one (still at 20) last.
+    releaseHeld[1]();
+    await settle();
+    releaseHeld[0]();
+    await settle();
+    // An edit that leaves the limit alone.
+    fireEvent.click(screen.getByRole("button", { name: "Edit Morning Story Tag" }));
+    fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "12" } });
+    await save();
+
+    expect(campaignManager.getState(CAMPAIGN)?.completions.max).toBe(30);
+  });
+
+  it("does not put a save's answer that is not a whole campaign on the card", async () => {
+    // The route saves the edit, but its answer names the campaign without the
+    // rest of it, and the reload is refused: the card has nothing to update
+    // from, so it must keep what it had rather than fill in defaults.
+    const thinAnswer: Answer = async (sent) => {
+      await realRoute(updateCampaign)(sent);
+      return okWith({ campaign: { id: CAMPAIGN, state: "active" } })();
+    };
+    await openEditModal("Morning Story Tag", thinAnswer);
+    campaignList = "refused";
+    fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "15" } });
+    await save();
+    // The campaign's only Edit button, whatever name its card shows now.
+    fireEvent.click(screen.getByRole("button", { name: /^Edit / }));
+
+    expect(screen.getByLabelText("Max Completions")).toHaveValue(50);
+    expect(screen.getByLabelText(/^Discount Value/)).toHaveValue(10);
   });
 
   it("does not save the placeholder the portal shows for a campaign with no name", async () => {

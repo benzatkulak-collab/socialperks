@@ -52,10 +52,23 @@ interface CampaignRow {
   actions?: string[];
 }
 
+/** A whole campaign as the routes send one: enough to draw its card with no defaults filled in. */
 function isCampaignRow(value: unknown): value is CampaignRow {
   if (typeof value !== "object" || value === null) return false;
-  const row = value as { id?: unknown; state?: unknown };
-  return typeof row.id === "string" && typeof row.state === "string";
+  const row = value as {
+    id?: unknown;
+    state?: unknown;
+    completions?: { current?: unknown; max?: unknown } | null;
+    budget?: { allocated?: unknown; type?: unknown } | null;
+  };
+  return (
+    typeof row.id === "string" &&
+    typeof row.state === "string" &&
+    typeof row.completions?.current === "number" &&
+    (row.completions.max === null || typeof row.completions.max === "number") &&
+    typeof row.budget?.allocated === "number" &&
+    typeof row.budget.type === "string"
+  );
 }
 
 /** The portal's card for a campaign the server sent. */
@@ -252,7 +265,12 @@ export function BusinessPortal({ biz, data, save, onLogout }: BusinessPortalProp
   // this after a successful launch / lifecycle action so the displayed ids
   // always match what the server's in-memory campaign manager actually has
   // (the optimistic prepend was sending random UUIDs that 404'd on PUT).
+  // Each reload is numbered, and its answer is used only if no newer reload
+  // has started since: a slow reload would otherwise put back what a later
+  // save changed.
+  const reloadCount = useRef(0);
   const reloadCampaigns = useCallback(async (): Promise<boolean> => {
+    const thisReload = ++reloadCount.current;
     try {
       const res = await apiFetch(
         `/api/v1/campaigns?businessId=${encodeURIComponent(biz.id)}&perPage=100`,
@@ -260,6 +278,8 @@ export function BusinessPortal({ biz, data, save, onLogout }: BusinessPortalProp
       );
       if (!res.ok) return false;
       const json = await res.json().catch(() => null);
+      // A newer reload has the list in hand: nothing failed here.
+      if (thisReload !== reloadCount.current) return true;
       const rows: CampaignRow[] = json?.data?.campaigns ?? [];
       if (!Array.isArray(rows)) return false;
 
