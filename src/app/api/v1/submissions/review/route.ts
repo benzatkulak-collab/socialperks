@@ -13,6 +13,7 @@ import {
   parseBody,
   withTiming,
   serviceUnavailable,
+  subscriptionsUnavailable,
   type AuthUser,
 } from "../../_shared";
 import { withTenant, checkResourceAccess } from "../../_tenant";
@@ -180,7 +181,9 @@ export const POST = withTiming(async (req: NextRequest) => {
   // again still answers ALREADY_REVIEWED. A rejection uses no completion.
   const completionBusinessId = resolvedCampaign.businessId;
   if (dv.data === "approve" && existingSubmission.status === "pending") {
-    await hydrateSubscriptions(); // cold-start: read the real plan, not "free"
+    // Cold-start: read the real plan, not "free". If the read failed, the
+    // plan is not known: retry, leaving the submission pending.
+    if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
     const completionPlan = getBusinessPlan(completionBusinessId);
     const completionCheck = checkCompletionLimit(completionBusinessId, completionPlan);
     if (!completionCheck.allowed) {

@@ -88,6 +88,15 @@ export function serviceUnavailable(message: string, extra?: Record<string, strin
   return err("SERVICE_UNAVAILABLE", message, 503, { ...extra, "Retry-After": String(RETRY_AFTER_SECONDS) });
 }
 
+/**
+ * serviceUnavailable for when hydrateSubscriptions() resolved false
+ * (src/lib/billing/store.ts): the subscriptions could not be read, so the
+ * business's plan is not known. It is not "free".
+ */
+export function subscriptionsUnavailable(): NextResponse {
+  return serviceUnavailable("Subscriptions cannot be read right now. Retry shortly.");
+}
+
 // ─── Auth Helper ─────────────────────────────────────────────────────────────
 
 export interface AuthUser {

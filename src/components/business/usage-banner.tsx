@@ -89,6 +89,9 @@ function nextPlan(currentPlan: string): { key: string; label: string; price: str
 export function UsageBanner({ businessId, plan: planProp }: UsageBannerProps) {
   const [data, setData] = useState<UsageData | null>(null);
   const [starting, setStarting] = useState(false);
+  // Shown when checkout answered "retry" (503 SERVICE_UNAVAILABLE): the click
+  // is worth repeating in a few seconds, so the business stays here.
+  const [retryNotice, setRetryNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!businessId) return;
@@ -137,6 +140,7 @@ export function UsageBanner({ businessId, plan: planProp }: UsageBannerProps) {
     // into the SIGNUP flow and dead-ends — an activated free business literally
     // had no working path to pay. This is that path.
     setStarting(true);
+    setRetryNotice(null);
     try {
       const origin = window.location.origin;
       const res = await apiFetch("/api/v1/billing", {
@@ -150,9 +154,16 @@ export function UsageBanner({ businessId, plan: planProp }: UsageBannerProps) {
           cancelUrl: `${origin}/dashboard?checkout=cancelled`,
         }),
       });
-      const body = res.ok ? await res.json() : null;
-      if (body?.success && body.data?.url) {
+      const body = await res.json().catch(() => null);
+      if (res.ok && body?.success && body.data?.url) {
         window.location.href = body.data.url;
+        return;
+      }
+      if (res.status === 503 && body?.error?.code === "SERVICE_UNAVAILABLE") {
+        // The server could not read the subscriptions just then. Pricing
+        // would route this signed-in business into sign-up, so stay here.
+        setStarting(false);
+        setRetryNotice("Checkout couldn't start just now. Try again in a few seconds.");
         return;
       }
     } catch {
@@ -255,6 +266,11 @@ export function UsageBanner({ businessId, plan: planProp }: UsageBannerProps) {
               : `See ${upsell.label}`}
         </button>
       </div>
+      {retryNotice && (
+        <p role="status" className={`mt-2 text-xs ${tone.accent}`}>
+          {retryNotice}
+        </p>
+      )}
     </div>
   );
 }

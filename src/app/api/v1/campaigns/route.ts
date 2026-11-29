@@ -17,6 +17,7 @@ import {
   paginate,
   withTiming,
   serviceUnavailable,
+  subscriptionsUnavailable,
 } from "../_shared";
 import { withTenant, checkResourceAccess } from "../_tenant";
 import { recordUsage } from "@/lib/multi-tenant/isolation";
@@ -344,7 +345,8 @@ export const POST = withTiming(async (req: NextRequest) => {
   if (!(await ensureBusinessCampaignsLoaded(bv.data))) return campaignsUnavailable();
   // Cold-start: warm the subscription cache so a paying customer isn't read as
   // "free" (and rejected at the free-tier campaign limit) right after a deploy.
-  await hydrateSubscriptions();
+  // If that read failed, the plan is not known: retry.
+  if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
   const plan = getBusinessPlan(bv.data);
   const campaignCheck = checkCampaignLimit(bv.data, plan);
   if (!campaignCheck.allowed) {

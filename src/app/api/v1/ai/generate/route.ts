@@ -18,6 +18,7 @@ import {
   rateLimit,
   parseBody,
   withTiming,
+  subscriptionsUnavailable,
 } from "../../_shared";
 import { generateCampaigns, type GenerateOptions } from "@/lib/ai-engine";
 import {
@@ -72,8 +73,9 @@ export const POST = withTiming(async (req: NextRequest) => {
 
   // ── Plan enforcement: AI generation limit ──────────────────────────────────
   // Warm the subscription cache so a paying customer on a cold serverless
-  // instance isn't mis-read as "free" and wrongly throttled.
-  await hydrateSubscriptions();
+  // instance isn't mis-read as "free" and wrongly throttled. If the read
+  // failed, the plan is not known: retry.
+  if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
   const businessId = user.businessId ?? user.id;
   const plan = getBusinessPlan(businessId);
   const aiCheck = checkAiGenerationLimit(businessId, plan);
