@@ -928,7 +928,7 @@ Returns 404 in production. Returns demo businesses, influencers, and stats in de
 | ALREADY_REVIEWED | 409 | Submission already reviewed |
 | INVALID_STATE_TRANSITION | 409 | Trade/campaign state transition not allowed |
 | RATE_LIMIT_EXCEEDED | 429 | Too many requests |
-| SERVICE_UNAVAILABLE | 503 | The request's API key cannot be checked yet (it was not rejected), or a key could not be saved or revoked (nothing changed). Retry after `Retry-After` seconds |
+| SERVICE_UNAVAILABLE | 503 | The request's API key cannot be checked yet (it was not rejected), or a key's save or revoke could not be confirmed. Retry after `Retry-After` seconds; retrying is safe |
 | LEGAL_COMPLIANCE_VIOLATION | 400 | Campaign contains non-incentivizable actions |
 
 ---

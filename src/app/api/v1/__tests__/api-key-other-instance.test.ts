@@ -50,27 +50,34 @@ const OWNER = "usr_0f1e2d3c4b5a6978";
 let table: KeyRow[] = [];
 /** While true, the database refuses every write to api_keys. */
 let writesFail = false;
+/** While true, a write to api_keys never answers. */
+let writesHang = false;
+/** While true, the database refuses every read of api_keys. */
+let readsFail = false;
 /** How many times the instances have read api_keys. */
 let readCount = 0;
 
 /** Answer a statement about api_keys from `table`, as Postgres would; anything else finds nothing. */
 async function database(sql: string, params: unknown[] = []) {
   const statement = readApiKeysStatement(sql, params);
+  if (statement.kind === "insert" || statement.kind === "update") {
+    if (writesHang) await new Promise(() => {});
+    if (writesFail) throw new Error("connection terminated");
+  }
   switch (statement.kind) {
     case "other":
       return answer([]);
     case "insert":
-      if (writesFail) throw new Error("connection terminated");
       if (!table.some((r) => r.id === statement.row.id)) table.push(statement.row);
       return answer([]);
     case "update": {
-      if (writesFail) throw new Error("connection terminated");
       const hit = table.filter((r) => r.id === statement.id && r.business_id === statement.businessId);
       if (statement.setsInactive) for (const r of hit) r.active = false;
       return answer(hit.map((r) => pick(r, statement.returning)));
     }
     case "select":
       readCount += 1;
+      if (readsFail) throw new Error("connection terminated");
       return answer(table.filter((r) => r[statement.column] === statement.value).map((r) => pick(r, statement.columns)));
   }
 }
@@ -171,6 +178,8 @@ const madeUpKey = (n: number) => `sp_live_${n.toString(16).padStart(8, "0")}_${"
 beforeEach(() => {
   table = [];
   writesFail = false;
+  writesHang = false;
+  readsFail = false;
   readCount = 0;
   dbQuery.mockReset();
   dbQuery.mockImplementation(database);
@@ -236,6 +245,22 @@ describe("a key revoked on another instance", () => {
     expect((await here.webhooks({ "x-api-key": key.plaintext })).status).toBe(401);
   });
 
+  it("is not let in here once its row is 30 seconds old, even while the database cannot be read (503, to retry)", async () => {
+    const there = await startInstance();
+    const key = await makeKeyOn(there);
+    const here = await startInstance();
+    expect((await here.webhooks({ "x-api-key": key.plaintext })).status).toBe(200);
+    vi.useFakeTimers({ toFake: ["Date"] });
+
+    expect(await there.keys.revokeApiKey({ id: key.id, businessId: BIZ })).toBe(true);
+    readsFail = true;
+    vi.setSystemTime(Date.now() + 30_000);
+
+    const res = await here.webhooks({ "x-api-key": key.plaintext });
+    expect(res.status).toBe(503);
+    expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
+  });
+
   it("is shown as revoked in this instance's dashboard list at once", async () => {
     const there = await startInstance();
     const key = await makeKeyOn(there);
@@ -260,6 +285,18 @@ describe("writes the other instances depend on", () => {
     expect(res.status).toBe(503);
     expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
     expect(JSON.stringify(await res.json())).not.toMatch(/sp_(live|test)_/);
+  });
+
+  it("a save the database does not answer within 5 seconds answers 503, inside the platform's own time limit", async () => {
+    const here = await startInstance();
+    writesHang = true;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    const pending = here.createKey();
+    await vi.advanceTimersByTimeAsync(5_000);
+    const res = await Promise.race([pending, new Promise<null>((resolve) => setImmediate(() => resolve(null)))]);
+
+    expect(res?.status).toBe(503);
   });
 
   it("an agent approval whose key the database refused hands out no code", async () => {

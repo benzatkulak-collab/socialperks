@@ -93,6 +93,12 @@ async function policies() {
   }));
 }
 
+// In CI these tests must run: skipped there, a broken statement would pass
+// again the way the uuid column did.
+it.runIf(process.env.CI)("runs in CI, where TEST_DATABASE_URL is set, so the tests below are not skipped", () => {
+  expect(SERVER, "TEST_DATABASE_URL is not set in CI").toBeTruthy();
+});
+
 describe.skipIf(!SERVER)("API keys on a real Postgres", () => {
   beforeAll(async () => {
     admin = postgres(SERVER!, { max: 1, onnotice: () => {} });

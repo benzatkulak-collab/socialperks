@@ -43,13 +43,13 @@ export const DELETE = withTiming(
     }
 
     // The database decides, so a key made on any instance can be revoked
-    // here, and the revoke holds on every instance. If it could not be
-    // written, nothing was revoked: say so rather than "revoked".
+    // here, and the revoke holds on every instance. If the database did not
+    // confirm it, say so rather than "revoked"; asking again is safe.
     let ok_: boolean;
     try {
       ok_ = await revokeApiKey({ id, businessId: user.businessId });
     } catch {
-      return apiKeysUnavailable("The API key could not be revoked right now and still works. Retry shortly.");
+      return apiKeysUnavailable("The revoke could not be confirmed. Retry shortly; retrying is safe.");
     }
     // Same response whether the key existed and was revoked or didn't exist
     // at all (or belonged to another business). Avoids enumeration of valid IDs.

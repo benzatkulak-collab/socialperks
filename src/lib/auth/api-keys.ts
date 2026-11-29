@@ -331,6 +331,15 @@ export const API_KEYS_RETRY_AFTER_MS = 5_000;
  */
 const API_KEYS_QUERY_TIMEOUT_MS = 10_000;
 
+/**
+ * The same for a save or a revoke, which a person waits on. Shorter, so the
+ * route answers 503 with Retry-After before the platform ends the function
+ * (Netlify's default limit is 10 seconds). A write given up on may still
+ * commit later: a revoke is safe to repeat, and a key whose save was given
+ * up on was never handed out.
+ */
+const API_KEYS_WRITE_TIMEOUT_MS = 5_000;
+
 /** `work`, failed if it has not settled within `ms`. */
 function withinTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -549,7 +558,7 @@ export async function persistApiKey(input: GeneratedApiKey): Promise<boolean> {
           stored.createdAt,
         ],
       ),
-      API_KEYS_QUERY_TIMEOUT_MS,
+      API_KEYS_WRITE_TIMEOUT_MS,
     );
     stored.readAt = Date.now();
     return true;
@@ -640,8 +649,10 @@ export function listApiKeysForBusiness(businessId: string): ApiKeyRecord[] {
  * Revoke (soft-delete) a key: in Postgres first, then here, so the revoke
  * holds on every instance and survives this one. Resolves true if the key is
  * now revoked (it may have been already), false if no key with that id
- * belongs to the business. Rejects if the database could not be written:
- * then nothing was revoked anywhere, and the caller must not say it was.
+ * belongs to the business. Rejects if the database did not confirm the write
+ * (it failed, or did not answer within API_KEYS_WRITE_TIMEOUT_MS and may yet
+ * commit): the caller must not say the key was revoked, and asking again is
+ * safe.
  */
 export async function revokeApiKey(args: { id: string; businessId: string }): Promise<boolean> {
   const id = canonicalKeyId(args.id);
@@ -657,7 +668,7 @@ export async function revokeApiKey(args: { id: string; businessId: string }): Pr
         `UPDATE api_keys SET active = false, updated_at = now() WHERE id = $1 AND business_id = $2 RETURNING ${KEY_COLUMNS}`,
         [id, args.businessId],
       ),
-      API_KEYS_QUERY_TIMEOUT_MS,
+      API_KEYS_WRITE_TIMEOUT_MS,
     );
     const row = result.rows[0];
     if (!row) return false;
