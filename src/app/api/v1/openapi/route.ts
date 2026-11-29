@@ -468,7 +468,7 @@ function buildSpec() {
           tags: ["Submissions"],
           summary: "Approve or reject a submission",
           description:
-            "Approve releases the perk and closes the submission. An optional reason (up to 1,000 characters) is saved with the decision and shown to the customer in the rejection email. Owner business or API key with review.submissions scope, or the founder (an admin account with no business of its own) for any business.",
+            "Approve releases the perk and closes the submission. An optional reason (up to 1,000 characters) is saved with the decision and shown to the customer in the rejection email. Owner business, an API key with the review permission (agent sign-in scope review.submissions; a key with write alone is refused 403 API_KEY_CANNOT_REVIEW), or the founder (an admin account with no business of its own) for any business.",
           security: [{ BearerAuth: [] }, { ApiKey: [] }],
           requestBody: {
             required: true,

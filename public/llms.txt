@@ -41,7 +41,7 @@ Valid scopes: `read.campaigns`, `read.submissions`, `read.analytics`, `write.cam
 
 - [Create campaign](/api/v1/campaigns): POST. Requires API key or JWT.
 - [Submit proof](/api/v1/submissions): POST. Requires API key or JWT. With an API key, name the customer in `customerEmail`: the submission and its perk are theirs.
-- [Review submission](/api/v1/submissions/review): POST. Approve or reject.
+- [Review submission](/api/v1/submissions/review): POST. Approve or reject. An API key needs the review permission (scope `review.submissions`); write alone is refused 403.
 - [AI quick-start](/api/v1/ai/quick-start): POST. One-shot campaign recommendation.
 - [AI campaign agent](/api/v1/ai/campaign-agent): POST. Full marketing plan.
 - [Agent activity rollup](/api/v1/agent-activity): GET. Per-agent activity for the dashboard.

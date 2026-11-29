@@ -47,11 +47,16 @@ import { hydrateSubscriptions } from "@/lib/billing/store";
  *   only submissions on its own business's campaigns. An admin with a
  *   business of its own counts as that business here, as in
  *   GET /api/v1/submissions.
+ * - An API key reviews only with its "review" (or "admin") permission;
+ *   "write" alone is refused 403 API_KEY_CANNOT_REVIEW (Ben, 2026-11-29).
+ *   "review" needs no "write". A key with it may review any of its own
+ *   business's submissions, including one it filed for a customer, so an
+ *   agent the owner allowed to review runs the whole loop by itself.
  */
 function reviewerOf(req: NextRequest): { user: AuthUser; tenant: TenantContext | null } | NextResponse {
-  const user = getUser(req);
+  const user = getUser(req, "review");
   if (user && user.role === "admin" && !user.businessId) return { user, tenant: null };
-  return withTenant(req);
+  return withTenant(req, "review");
 }
 
 // ─── POST ───────────────────────────────────────────────────────────────────

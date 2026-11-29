@@ -200,7 +200,7 @@ export const FAQ_ENTRIES: FaqEntry[] = [
     category: "agents",
     question: "How do AI agents authenticate to Social Perks?",
     answer:
-      "Via API keys (x-api-key header). A human signs in to the dashboard at /dashboard/api-keys, mints a key, and hands it to their agent. The plaintext key is shown once on creation; only the hash is stored. Keys can be scoped (read, write, admin), revoked at any time, and have optional expiration. JWT auth is also supported but API keys are recommended for machine-to-machine.",
+      "Via API keys (x-api-key header). A human signs in to the dashboard at /dashboard/api-keys, mints a key, and hands it to their agent. The plaintext key is shown once on creation; only the hash is stored. Keys can be scoped (read, write, review, admin), revoked at any time, and have optional expiration. JWT auth is also supported but API keys are recommended for machine-to-machine.",
   },
   {
     slug: "what-can-an-agent-do-on-my-behalf",
