@@ -40,6 +40,58 @@ interface ActiveCampaign {
   createdAt: string;
 }
 
+/** A campaign as GET /api/v1/campaigns lists it, and as PUT /api/v1/campaigns answers an edit. */
+interface CampaignRow {
+  id: string;
+  state: string;
+  completions?: { current: number; max: number | null };
+  budget?: { allocated: number; type: string };
+  expiry?: { launchedAt: string };
+  transitions?: Array<{ to: string; reason: string }>;
+  name?: string;
+  actions?: string[];
+}
+
+function isCampaignRow(value: unknown): value is CampaignRow {
+  if (typeof value !== "object" || value === null) return false;
+  const row = value as { id?: unknown; state?: unknown };
+  return typeof row.id === "string" && typeof row.state === "string";
+}
+
+/** The portal's card for a campaign the server sent. */
+function toActiveCampaign(c: CampaignRow): ActiveCampaign {
+  const actionId = c.actions?.[0];
+  const action = actionId ? findAction(actionId) : null;
+  const platformId = action?.platformId;
+  const platform = platformId ? findPlatform(platformId) : null;
+  const rewardType: ActiveCampaign["rewardType"] =
+    c.budget?.type === "dol" ? "dol" : "pct";
+  const rewardValueRaw = c.budget?.allocated ?? 0;
+  const rewardValue =
+    rewardType === "pct"
+      ? `${rewardValueRaw}% off`
+      : `$${rewardValueRaw} off`;
+  const status: ActiveCampaign["status"] =
+    c.state === "active"
+      ? "active"
+      : c.state === "paused"
+        ? "paused"
+        : "ended";
+  return {
+    id: c.id,
+    name: c.name ?? `Campaign ${c.id.slice(-8)}`,
+    platform: platform?.name ?? "—",
+    platformIcon: platform?.icon ?? "📣",
+    action: action?.label ?? "—",
+    rewardType,
+    rewardValue,
+    status,
+    completions: c.completions?.current ?? 0,
+    maxCompletions: c.completions?.max ?? null,
+    createdAt: (c.expiry?.launchedAt ?? new Date().toISOString()).slice(0, 10),
+  };
+}
+
 export interface BusinessPortalProps {
   biz: SeedBusiness;
   data: SeedData;
@@ -208,52 +260,10 @@ export function BusinessPortal({ biz, data, save, onLogout }: BusinessPortalProp
       );
       if (!res.ok) return false;
       const json = await res.json().catch(() => null);
-      const rows: Array<{
-        id: string;
-        state: string;
-        completions?: { current: number; max: number | null };
-        budget?: { allocated: number; type: string };
-        expiry?: { launchedAt: string };
-        transitions?: Array<{ to: string; reason: string }>;
-        name?: string;
-        actions?: string[];
-      }> = json?.data?.campaigns ?? [];
+      const rows: CampaignRow[] = json?.data?.campaigns ?? [];
       if (!Array.isArray(rows)) return false;
 
-      const mapped: ActiveCampaign[] = rows.map((c) => {
-        const actionId = c.actions?.[0];
-        const action = actionId ? findAction(actionId) : null;
-        const platformId = action?.platformId;
-        const platform = platformId ? findPlatform(platformId) : null;
-        const rewardType: ActiveCampaign["rewardType"] =
-          c.budget?.type === "dol" ? "dol" : "pct";
-        const rewardValueRaw = c.budget?.allocated ?? 0;
-        const rewardValue =
-          rewardType === "pct"
-            ? `${rewardValueRaw}% off`
-            : `$${rewardValueRaw} off`;
-        const status: ActiveCampaign["status"] =
-          c.state === "active"
-            ? "active"
-            : c.state === "paused"
-              ? "paused"
-              : "ended";
-        return {
-          id: c.id,
-          name: c.name ?? `Campaign ${c.id.slice(-8)}`,
-          platform: platform?.name ?? "—",
-          platformIcon: platform?.icon ?? "📣",
-          action: action?.label ?? "—",
-          rewardType,
-          rewardValue,
-          status,
-          completions: c.completions?.current ?? 0,
-          maxCompletions: c.completions?.max ?? null,
-          createdAt: (c.expiry?.launchedAt ?? new Date().toISOString()).slice(0, 10),
-        };
-      });
-
-      setMyCampaigns(mapped);
+      setMyCampaigns(rows.map(toActiveCampaign));
       return true;
     } catch {
       // Best-effort hydration — fall back to existing local state.
@@ -485,13 +495,21 @@ export function BusinessPortal({ biz, data, save, onLogout }: BusinessPortalProp
     setEditingCampaign(campaign);
   }, []);
 
-  const handleEditSave = useCallback(() => {
-    setEditingCampaign(null);
-    showToast("Campaign updated successfully.");
-    // The next edit opens on this list's entry, so it must show what was
-    // just saved: a stale limit would be sent back on the next save.
-    void reloadCampaigns();
-  }, [showToast, reloadCampaigns]);
+  const handleEditSave = useCallback(
+    (saved: unknown) => {
+      setEditingCampaign(null);
+      // The next edit opens on this list's entry, so it must show what was
+      // just saved, or it would send an old limit back. Use the server's
+      // answer at once: the reload below may fail, or the owner may open
+      // the edit again before it lands.
+      if (isCampaignRow(saved)) {
+        setMyCampaigns((prev) => prev.map((c) => (c.id === saved.id ? toActiveCampaign(saved) : c)));
+      }
+      showToast("Campaign updated successfully.");
+      void reloadCampaigns();
+    },
+    [showToast, reloadCampaigns]
+  );
 
   const handleEditClose = useCallback(() => {
     setEditingCampaign(null);

@@ -25,7 +25,15 @@ import { campaignManager } from "@/lib/campaign-state-machine";
 import { clearCampaignStore } from "@/lib/campaign-state-machine/persist";
 import { getInMemoryStore } from "@/lib/db/connection";
 import { signJWT } from "@/lib/auth";
-import { fakeApi, listOf, okWith, times, type Answer, type SentRequest } from "@/__tests__/helpers/fake-api";
+import {
+  errorWith,
+  fakeApi,
+  listOf,
+  okWith,
+  times,
+  type Answer,
+  type SentRequest,
+} from "@/__tests__/helpers/fake-api";
 
 vi.mock("@/lib/hooks/use-business-dashboard", () => ({
   useBusinessDashboard: () => ({
@@ -118,15 +126,39 @@ afterEach(() => {
 });
 
 /**
+ * How GET /api/v1/campaigns answers: the real route, or, once a test switches
+ * it, a refusal (the reload after a save fails) or nothing until released
+ * (the owner is quicker than the reload).
+ */
+let campaignList: "real" | "refused" | "held" = "real";
+let releaseHeld: Array<() => void> = [];
+const listAnswer: Answer = (sent) => {
+  if (campaignList === "refused") return errorWith(503, "UNAVAILABLE", "Try again in a moment")();
+  if (campaignList === "held") {
+    return new Promise<Response>((resolve) => releaseHeld.push(() => resolve(realRoute(listCampaigns)(sent))));
+  }
+  return realRoute(listCampaigns)(sent);
+};
+
+afterEach(() => {
+  campaignList = "real";
+  releaseHeld.forEach((release) => release());
+  releaseHeld = [];
+});
+
+/**
  * Opens the portal on the shop's home, with the campaign list, the CSRF token
  * and every save answered by the real routes, then opens the edit modal of
  * the campaign the portal lists as `listedAs`.
  */
-async function openEditModal(listedAs = "Morning Story Tag"): Promise<void> {
+async function openEditModal(
+  listedAs = "Morning Story Tag",
+  saveAnswer: Answer = realRoute(updateCampaign)
+): Promise<void> {
   fakeApi({
-    "GET /api/v1/campaigns": times(10, realRoute(listCampaigns)),
+    "GET /api/v1/campaigns": times(10, listAnswer),
     "GET /api/v1/csrf": times(3, realRoute(getCsrfToken)),
-    "PUT /api/v1/campaigns": times(3, realRoute(updateCampaign)),
+    "PUT /api/v1/campaigns": times(3, saveAnswer),
     "GET /api/v1/submissions": [listOf("submissions", [])],
     "GET /api/v1/referrals/me": [okWith({})],
   });
@@ -134,10 +166,15 @@ async function openEditModal(listedAs = "Morning Story Tag"): Promise<void> {
   fireEvent.click(await screen.findByRole("button", { name: `Edit ${listedAs}` }));
 }
 
-/** Clicks Save Changes and waits for the server's answer to reach the modal. */
+/**
+ * Clicks Save Changes, waits for the server's answer to reach the modal, and
+ * then for the modal to close (600 ms later), so its timer and the reload it
+ * starts stay inside the test.
+ */
 async function save(): Promise<void> {
   fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
   await screen.findByText("Campaign updated successfully!");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), { timeout: 3000 });
 }
 
 /**
@@ -192,6 +229,48 @@ describe("editing a campaign in the business portal", () => {
     await save();
 
     expect(campaignManager.getState(CAMPAIGN)?.completions.max).toBeNull();
+  });
+
+  it("keeps a limit the owner lowered when the list cannot be reloaded after the save", async () => {
+    await openEditModal();
+    campaignList = "refused";
+    fireEvent.change(screen.getByLabelText("Max Completions"), { target: { value: "20" } });
+    await save();
+    fireEvent.click(screen.getByRole("button", { name: "Edit Morning Story Tag" }));
+    fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "12" } });
+    await save();
+
+    expect(campaignManager.getState(CAMPAIGN)?.completions.max).toBe(20);
+  });
+
+  it("keeps a limit the owner lowered when they edit again before the list has reloaded", async () => {
+    await openEditModal();
+    campaignList = "held";
+    fireEvent.change(screen.getByLabelText("Max Completions"), { target: { value: "20" } });
+    await save();
+    fireEvent.click(screen.getByRole("button", { name: "Edit Morning Story Tag" }));
+    fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "12" } });
+    await save();
+
+    expect(campaignManager.getState(CAMPAIGN)?.completions.max).toBe(20);
+  });
+
+  it("keeps a limit the owner lowered when the save's answer does not carry the campaign", async () => {
+    // The real route saves the edit; its answer reaches the page without the
+    // campaign, so only the reload after the save can refresh the list.
+    const saveWithoutCampaign: Answer = async (sent) => {
+      await realRoute(updateCampaign)(sent);
+      return okWith({})();
+    };
+    await openEditModal("Morning Story Tag", saveWithoutCampaign);
+    fireEvent.change(screen.getByLabelText("Max Completions"), { target: { value: "20" } });
+    fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "15" } });
+    await save();
+    await editAgainOnceListed("15% off");
+    fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "12" } });
+    await save();
+
+    expect(campaignManager.getState(CAMPAIGN)?.completions.max).toBe(20);
   });
 
   it("does not save the placeholder the portal shows for a campaign with no name", async () => {

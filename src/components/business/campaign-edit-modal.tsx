@@ -27,7 +27,8 @@ interface ActiveCampaign {
 
 export interface CampaignEditModalProps {
   campaign: ActiveCampaign;
-  onSave: () => void;
+  /** Called as the modal closes after a save, with the campaign as the server saved it (null if its answer had none). */
+  onSave: (savedCampaign: unknown) => void;
   onClose: () => void;
 }
 
@@ -128,9 +129,10 @@ export function CampaignEditModal({
         return;
       }
 
+      const answer = await res.json().catch(() => null);
       setSuccess(true);
       setTimeout(() => {
-        onSave();
+        onSave(answer?.data?.campaign ?? null);
       }, 600);
     } catch {
       setError("Network error. Please try again.");
