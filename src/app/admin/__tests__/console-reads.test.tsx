@@ -47,9 +47,15 @@ const FOUNDER = { id: "usr_test_founder", email: "founder@example.test", role: "
 
 // The console shows a time in the viewer's own zone. Pin one, so that the
 // expected text can be written out by hand. March 2026 is EST (UTC-5).
+// Setting TZ while tests run takes effect in vitest's default pool (one
+// process per file), not in worker threads, so check that it took.
 const zoneBefore = process.env.TZ;
 beforeAll(() => {
   process.env.TZ = "America/New_York";
+  expect(
+    Intl.DateTimeFormat().resolvedOptions().timeZone,
+    "process.env.TZ did not take effect (vitest --pool=threads?); the expected times assume America/New_York"
+  ).toBe("America/New_York");
 });
 afterAll(() => {
   if (zoneBefore === undefined) delete process.env.TZ;
@@ -126,9 +132,9 @@ function statsNow(): Promise<Response> {
   return askAsFounder(getAdminStats, "/api/v1/admin/stats");
 }
 
-/** The campaigns route's answer, for the campaigns the server holds now. */
-function campaignsNow(): Promise<Response> {
-  return askAsFounder(listCampaigns, "/api/v1/campaigns");
+/** The campaigns route's answer to a page's query, for the campaigns the server holds now. */
+function campaignsNow(query = ""): Promise<Response> {
+  return askAsFounder(listCampaigns, `/api/v1/campaigns${query}`);
 }
 
 /**
@@ -288,7 +294,8 @@ describe("/admin/campaigns", () => {
   async function twoCampaigns(): Promise<Response> {
     await at("2026-03-01T15:00:00.000Z", () => activeCampaign("camp_test_limited", "Spring Story Tag", 50, 3));
     await at("2026-03-02T15:00:00.000Z", () => activeCampaign("camp_test_unlimited", "Open Reel Shout-out", null, 1));
-    return at("2026-03-02T15:10:00.000Z", campaignsNow);
+    // The query /admin/campaigns sends with no state filter picked.
+    return at("2026-03-02T15:10:00.000Z", () => campaignsNow("?perPage=100"));
   }
 
   it("lists each campaign's completions, limit and launch date, and their total", async () => {
