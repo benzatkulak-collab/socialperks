@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { campaignManager } from "@/lib/campaign-state-machine";
-import { loadLifecycle } from "@/lib/campaign-state-machine/persist";
+import { loadLifecycleChecked } from "@/lib/campaign-state-machine/persist";
 import { createSeedData } from "@/lib/seed";
 import { getUserByBusinessId, ensureUsersSeeded } from "@/lib/auth/user-store";
 import { PLATFORMS, findAction, findPlatform } from "@/lib/platforms";
@@ -83,6 +83,10 @@ async function getOwnerRefCode(businessId: string): Promise<string | null> {
  * Look up a campaign: in-memory map → event-store rehydrate → durable DB row.
  * The first two are per-process and wiped on redeploy, so the DB fallback is
  * what keeps a live campaign's /c/{id} page from 404ing after a cold start.
+ *
+ * A DB read that failed throws, so the page shows the app's error page (which
+ * offers a retry) rather than "not found", which a customer at the counter
+ * and a search engine would both take as final.
  */
 async function getCampaign(campaignId: string) {
   let lifecycle = campaignManager.getState(campaignId);
@@ -90,10 +94,11 @@ async function getCampaign(campaignId: string) {
     lifecycle = campaignManager.rehydrate(campaignId) ?? undefined;
   }
   if (!lifecycle) {
-    const fromDb = await loadLifecycle(campaignId);
-    if (fromDb) {
-      campaignManager.register(fromDb);
-      lifecycle = fromDb;
+    const read = await loadLifecycleChecked(campaignId);
+    if (!read.ok) throw new Error("The campaign cannot be read right now.");
+    if (read.lifecycle) {
+      campaignManager.register(read.lifecycle);
+      lifecycle = read.lifecycle;
     }
   }
   return lifecycle ?? null;

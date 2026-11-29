@@ -11,14 +11,16 @@
 //
 // DURABILITY: a cron runs on a cold serverless instance with empty in-memory
 // state, so we hydrate from Postgres first — hydrateSubmissions() loads the
-// submission cache and loadLifecyclesForBusiness() loads each business's
+// submission cache and loadLifecyclesForBusinessChecked() loads each business's
 // campaigns into campaignManager — before buildDigestData reads them. Without
-// this every digest would show a false zero-state.
+// this every digest would show a false zero-state. A read that FAILS is treated
+// the same way: no digest is built on it (the run fails, or that business is
+// counted as failed).
 // ==============================================================================
 
 import { businessRepo } from "@/lib/db/repositories";
 import { campaignManager } from "@/lib/campaign-state-machine";
-import { loadLifecyclesForBusiness } from "@/lib/campaign-state-machine/persist";
+import { loadLifecyclesForBusinessChecked } from "@/lib/campaign-state-machine/persist";
 import { hydrateSubmissions } from "@/lib/submissions";
 import { emailProvider } from "@/lib/email";
 import { buildDigestData, generateDigestHtml, type DigestData } from "@/lib/email/digest";
@@ -67,11 +69,11 @@ export async function sendWeeklyDigests(
   const budget = opts.budget ?? UNLIMITED_BUDGET;
   const result: DigestRunResult = { processed: 0, sent: 0, skipped: 0, failed: 0, more: false };
 
-  // Hydrate durable submission state once for the whole run.
-  try {
-    await hydrateSubmissions();
-  } catch (e) {
-    captureError(e, { source: "send-weekly-digests.hydrateSubmissions" });
+  // Hydrate durable submission state once for the whole run. If that read
+  // failed, every digest would report no submissions: send none, and fail the
+  // run so the cron route answers 500 (the read's error is already captured).
+  if (!(await hydrateSubmissions())) {
+    throw new Error("Submissions cannot be read right now, so no digest was sent.");
   }
 
   // Page through all (non-deleted) businesses. A large perPage is fine at the
@@ -91,9 +93,15 @@ export async function sendWeeklyDigests(
     result.cursor = biz.id;
     try {
       // Load this business's campaigns from Postgres into the state machine so
-      // buildDigestData's campaignManager.listByBusiness() sees them.
-      const lifecycles = await loadLifecyclesForBusiness(biz.id);
-      for (const lc of lifecycles) campaignManager.register(lc);
+      // buildDigestData's campaignManager.listByBusiness() sees them. If that
+      // read failed, its digest would say it has no campaigns: count it as
+      // failed and send it nothing.
+      const read = await loadLifecyclesForBusinessChecked(biz.id);
+      if (!read.ok) {
+        result.failed++;
+        continue;
+      }
+      for (const lc of read.lifecycles) campaignManager.register(lc);
 
       const data = buildDigestData(biz.id, biz.name, biz.email);
       if (!shouldSendWeeklyDigest(data)) {

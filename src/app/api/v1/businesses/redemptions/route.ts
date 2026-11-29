@@ -14,7 +14,7 @@
 
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
-import { ok, err, rateLimit, getQuery, waitForApiKeys } from "../../_shared";
+import { ok, err, rateLimit, getQuery, waitForApiKeys, serviceUnavailable } from "../../_shared";
 import { withTenant, checkResourceAccess } from "../../_tenant";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { ensureBusinessCampaignsLoaded } from "@/lib/campaign-state-machine/persist";
@@ -40,8 +40,11 @@ export async function GET(req: NextRequest) {
   const access = checkResourceAccess(tenant, v.data);
   if (access) return access;
 
-  // Cold-start: hydrate so the ROI view isn't all-zeros after a redeploy.
-  await ensureBusinessCampaignsLoaded(v.data);
+  // Cold-start: hydrate so the ROI view isn't all-zeros after a redeploy. If
+  // that read failed, all-zeros would be just as wrong: retry.
+  if (!(await ensureBusinessCampaignsLoaded(v.data))) {
+    return serviceUnavailable("Campaigns cannot be read right now. Retry shortly.");
+  }
   const campaigns = campaignManager.listByBusiness(v.data);
 
   // Aggregate the redemption-shaped view. Numbers are derived from the

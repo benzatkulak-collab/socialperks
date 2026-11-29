@@ -11,7 +11,7 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, rateLimit, getQuery, withTiming } from "../../_shared";
+import { ok, err, rateLimit, getQuery, withTiming, serviceUnavailable } from "../../_shared";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { ensureBusinessCampaignsLoaded } from "@/lib/campaign-state-machine/persist";
 import { validateId } from "@/lib/security/validate";
@@ -66,7 +66,10 @@ export const GET = withTiming(async (req: NextRequest) => {
 
   // Fetch active campaigns for this business. Cold-start: hydrate first so the
   // embedded widget doesn't render empty (breaking the funnel) after a redeploy.
-  await ensureBusinessCampaignsLoaded(businessId);
+  // If that read failed, an empty widget would say the business offers nothing: retry.
+  if (!(await ensureBusinessCampaignsLoaded(businessId))) {
+    return serviceUnavailable("Campaigns cannot be read right now. Retry shortly.", corsHeaders());
+  }
   const allCampaigns = campaignManager.listByBusiness(businessId);
   const activeCampaigns = allCampaigns.filter((c) => c.state === "active");
 

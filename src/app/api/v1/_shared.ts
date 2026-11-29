@@ -76,8 +76,8 @@ export const RETRY_AFTER_SECONDS = 5;
  * should retry. A read that failed is never answered as "not found", "not
  * yours", or a list that leaves out what could not be read.
  */
-export function serviceUnavailable(message: string): NextResponse {
-  return err("SERVICE_UNAVAILABLE", message, 503, { "Retry-After": String(RETRY_AFTER_SECONDS) });
+export function serviceUnavailable(message: string, extra?: Record<string, string>): NextResponse {
+  return err("SERVICE_UNAVAILABLE", message, 503, { ...extra, "Retry-After": String(RETRY_AFTER_SECONDS) });
 }
 
 // ─── Auth Helper ─────────────────────────────────────────────────────────────
