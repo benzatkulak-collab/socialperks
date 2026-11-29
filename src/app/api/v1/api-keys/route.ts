@@ -110,8 +110,10 @@ export const POST = withTiming(async (req: NextRequest) => {
   let env: "live" | "test" = process.env.NODE_ENV === "production" ? "live" : "test";
   if (body.env === "live" || body.env === "test") env = body.env;
 
-  // permissions: optional string[]. Validate strict allowlist.
-  const ALLOWED_PERMISSIONS = ["read", "write", "admin"];
+  // permissions: optional string[]. Validate strict allowlist. "review" lets
+  // the key approve and reject submissions; "write" does not (see
+  // keyAllowsMethod in ../_shared.ts).
+  const ALLOWED_PERMISSIONS = ["read", "write", "review", "admin"];
   let permissions: string[] = ["read"];
   if (body.permissions !== undefined) {
     if (!Array.isArray(body.permissions)) {

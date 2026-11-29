@@ -58,6 +58,8 @@ export function ApiKeysClient() {
   const [agentName, setAgentName] = useState("");
   const [permRead, setPermRead] = useState(true);
   const [permWrite, setPermWrite] = useState(false);
+  // Approve or reject submissions. Write does not include it (Ben, 2026-11-29).
+  const [permReview, setPermReview] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [justCreated, setJustCreated] = useState<CreatedKey | null>(null);
   const [revoking, setRevoking] = useState<string | null>(null);
@@ -88,6 +90,7 @@ export function ApiKeysClient() {
     const permissions: string[] = [];
     if (permRead) permissions.push("read");
     if (permWrite) permissions.push("write");
+    if (permReview) permissions.push("review");
     if (permissions.length === 0) {
       setCreateError("Pick at least one permission.");
       return;
@@ -208,7 +211,21 @@ export function ApiKeysClient() {
                 />
                 <span className="text-brand-text">write</span>
               </label>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={permReview}
+                  onChange={(e) => setPermReview(e.target.checked)}
+                  disabled={creating}
+                />
+                <span className="text-brand-text">review</span>
+              </label>
             </div>
+            <p className="text-xs text-brand-text-dim mt-1">
+              Review lets the agent approve or reject submissions, which
+              releases perks, including proof it filed itself. Write does
+              not include it.
+            </p>
           </div>
           {createError && (
             <p className="text-red-400 text-sm">{createError}</p>

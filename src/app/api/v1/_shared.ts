@@ -91,9 +91,14 @@ export interface AuthUser {
  * (so it shows up correctly in audit logs as `agent:<id>`), role is
  * `"agent"` (callers needing the business-owner role check should
  * inspect businessId instead).
+ *
+ * `keyNeeds` is the permission an API key must hold for this request when it
+ * is not a read (see keyAllows): "write" unless the route says otherwise. The
+ * submission review route passes "review". It has no effect on any other
+ * credential.
  */
-export function getUser(req: NextRequest): AuthUser | null {
-  return authenticate(req)?.user ?? null;
+export function getUser(req: NextRequest, keyNeeds: KeyPermission = "write"): AuthUser | null {
+  return authenticate(req, keyNeeds)?.user ?? null;
 }
 
 /** Who a request authenticates as, and until when that credential holds. */
@@ -108,7 +113,7 @@ export interface Authenticated {
 }
 
 /** getUser, with the credential's expiry. Same checks, in the same order. */
-export function authenticate(req: NextRequest): Authenticated | null {
+export function authenticate(req: NextRequest, keyNeeds: KeyPermission = "write"): Authenticated | null {
   // 1. Check Authorization header
   const authHeader = req.headers.get("authorization");
   if (authHeader?.startsWith("Bearer ")) {
@@ -117,7 +122,7 @@ export function authenticate(req: NextRequest): Authenticated | null {
     // API-key tokens carry the sp_ prefix. Try those first so we don't
     // pay the JWT-verify CPU cost on every agent call.
     if (token.startsWith("sp_")) {
-      const apiKeyUser = tryApiKey(token, req.method);
+      const apiKeyUser = tryApiKey(token, req.method, keyNeeds);
       if (apiKeyUser) return apiKeyUser;
     }
 
@@ -156,7 +161,7 @@ export function authenticate(req: NextRequest): Authenticated | null {
   //    MCP / OpenAPI clients typically use this header.
   const apiKeyHeader = req.headers.get("x-api-key");
   if (apiKeyHeader) {
-    const apiKeyUser = tryApiKey(apiKeyHeader, req.method);
+    const apiKeyUser = tryApiKey(apiKeyHeader, req.method, keyNeeds);
     if (apiKeyUser) return apiKeyUser;
   }
 
@@ -194,11 +199,11 @@ export function authenticate(req: NextRequest): Authenticated | null {
  * unauthenticated() answers 503 rather than 401 for a key that still could
  * not be checked.
  */
-function tryApiKey(plaintext: string, method: string): Authenticated | null {
+function tryApiKey(plaintext: string, method: string, keyNeeds: KeyPermission): Authenticated | null {
   const record = verifyApiKey(plaintext);
   if (!record) return null;
-  // A key that may not write authenticates nothing that writes.
-  if (!keyAllowsMethod(record.permissions, method)) return null;
+  // A key without the permission this request needs authenticates nothing.
+  if (!keyAllowsMethod(record.permissions, method, keyNeeds)) return null;
   return {
     user: {
       // Use the api-key record id rather than businessId so audit logs
@@ -215,27 +220,38 @@ function tryApiKey(plaintext: string, method: string): Authenticated | null {
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 /**
- * API-key permissions: "read", "write", "admin". The dashboard mints "read"
- * and, only if the owner ticks it, "write"; agent OAuth maps read.* scopes to
- * "read" and the rest to "write". Any key may read (as it always could); only
- * "write" or "admin" may send a request that can change data. A POST that
- * only reads (e.g. billing get_usage) therefore needs a write key too.
+ * What an API key must hold for a request that is not a read: "write" to
+ * change data, "review" to approve or reject a submission (the review route
+ * asks for it). "admin" covers both.
  */
-function keyAllowsMethod(permissions: readonly string[], method: string): boolean {
+export type KeyPermission = "write" | "review";
+
+/**
+ * API-key permissions: "read", "write", "review", "admin". The dashboard
+ * mints "read" and, only if the owner ticks them, "write" and "review"; agent
+ * OAuth maps read.* scopes to "read", write.* to "write" and
+ * review.submissions to "review". Any key may read (as it always could).
+ * Anything else needs the permission the route names in `keyNeeds`, or
+ * "admin": "write" for a request that can change data, so a POST that only
+ * reads (e.g. billing get_usage) needs a write key too; "review" to approve
+ * or reject a submission, which "write" does not cover (Ben, 2026-11-29).
+ * "review" covers nothing but that, so it never stands in for "write".
+ */
+function keyAllowsMethod(permissions: readonly string[], method: string, keyNeeds: KeyPermission = "write"): boolean {
   if (READ_METHODS.has(method.toUpperCase())) return true;
-  return permissions.includes("write") || permissions.includes("admin");
+  return permissions.includes(keyNeeds) || permissions.includes("admin");
 }
 
 /**
- * True when the request carries a valid API key that may only read, on a
- * request that writes. getUser treats such a request as unauthenticated;
- * this lets requireAuth / withTenant say why.
+ * True when the request carries a valid API key that lacks the permission it
+ * needs (see keyAllowsMethod). getUser treats such a request as
+ * unauthenticated; this lets requireAuth / withTenant say why.
  */
-function isReadOnlyKeyOnWrite(req: NextRequest): boolean {
+function keyLacksPermission(req: NextRequest, keyNeeds: KeyPermission): boolean {
   if (READ_METHODS.has(req.method.toUpperCase())) return false;
   return apiKeysOn(req).some((c) => {
     const record = verifyApiKey(c);
-    return !!record && !keyAllowsMethod(record.permissions, req.method);
+    return !!record && !keyAllowsMethod(record.permissions, req.method, keyNeeds);
   });
 }
 
@@ -312,13 +328,21 @@ export async function requireBusinessApiKeys(businessId: string): Promise<NextRe
  * carried a well-formed API key this instance could not check yet (the
  * database did not answer in time, or too many unknown keys were looked up;
  * the key may be valid, and an agent told 401 would throw it away), 403 when
- * it carried a read-only API key on a write, else 401.
+ * it carried a valid API key without the permission the request needs
+ * (`keyNeeds`, as passed to getUser), else 401.
  */
-export function unauthenticated(req: NextRequest): NextResponse {
+export function unauthenticated(req: NextRequest, keyNeeds: KeyPermission = "write"): NextResponse {
   if (apiKeysOn(req).some((k) => apiKeyNotYetCheckable(k))) {
     return apiKeysUnavailable("API keys cannot be checked right now. Retry shortly; the key was not rejected.");
   }
-  if (isReadOnlyKeyOnWrite(req)) {
+  if (keyLacksPermission(req, keyNeeds)) {
+    if (keyNeeds === "review") {
+      return err(
+        "API_KEY_CANNOT_REVIEW",
+        "This API key cannot approve or reject submissions. Use a key with the review permission (review.submissions when an agent signs in).",
+        403,
+      );
+    }
     return err(
       "API_KEY_READ_ONLY",
       "This API key can only read. Use a key with write permission to change data.",

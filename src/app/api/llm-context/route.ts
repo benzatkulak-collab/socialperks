@@ -70,7 +70,7 @@ export async function GET(): Promise<Response> {
           "getCampaignStats (auth)",
           "createCampaign (auth, write)",
           "submitProof (auth, write)",
-          "reviewSubmission (auth, write)",
+          "reviewSubmission (auth, review)",
         ],
       },
       openapi: `${SITE_URL}/api/v1/openapi`,
