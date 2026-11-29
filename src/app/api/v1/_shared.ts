@@ -97,6 +97,15 @@ export function subscriptionsUnavailable(): NextResponse {
   return serviceUnavailable("Subscriptions cannot be read right now. Retry shortly.");
 }
 
+/**
+ * serviceUnavailable for when ensureUsageLoaded() resolved false
+ * (src/lib/billing/enforcement.ts): this month's usage could not be read, so
+ * whether the business is under its limit is not known. It has not used 0.
+ */
+export function usageUnavailable(): NextResponse {
+  return serviceUnavailable("This month's usage cannot be read right now. Retry shortly.");
+}
+
 // ─── Auth Helper ─────────────────────────────────────────────────────────────
 
 export interface AuthUser {

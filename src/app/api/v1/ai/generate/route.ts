@@ -19,10 +19,12 @@ import {
   parseBody,
   withTiming,
   subscriptionsUnavailable,
+  usageUnavailable,
 } from "../../_shared";
 import { generateCampaigns, type GenerateOptions } from "@/lib/ai-engine";
 import {
   checkAiGenerationLimit,
+  ensureUsageLoaded,
   recordAiGeneration,
   getBusinessPlan,
   buildPlanLimitError,
@@ -77,6 +79,9 @@ export const POST = withTiming(async (req: NextRequest) => {
   // failed, the plan is not known: retry.
   if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
   const businessId = user.businessId ?? user.id;
+  // And this month's generations so far, which a new instance has not
+  // counted. If that read failed: retry, not "0 used".
+  if (!(await ensureUsageLoaded(businessId))) return usageUnavailable();
   const plan = getBusinessPlan(businessId);
   const aiCheck = checkAiGenerationLimit(businessId, plan);
   if (!aiCheck.allowed) {
