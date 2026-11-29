@@ -475,7 +475,7 @@ void ensureHydrated();
  *
  * verifyApiKey stays synchronous and reads only the cache, so on a cold
  * instance it cannot see a key until this has resolved: a request that
- * carries a key awaits it first (waitForApiKeys, src/app/api/v1/_shared.ts).
+ * carries a key awaits it first (waitForCredentials, src/app/api/v1/_shared.ts).
  */
 export function apiKeysLoaded(): Promise<boolean> {
   return ensureHydrated();
