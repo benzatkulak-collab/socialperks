@@ -346,6 +346,24 @@ export async function loadActiveLifecycles(): Promise<ActiveCampaignsRead> {
   }
 }
 
+/** Which of `ids` have a row in the durable table, in any state; null when the read failed. */
+export async function findStoredCampaignIds(ids: readonly string[]): Promise<Set<string> | null> {
+  if (ids.length === 0) return new Set();
+  const store = getInMemoryStore();
+  if (store) return new Set(ids.filter((id) => store.selectById(CAMPAIGN_TABLE, id) !== null));
+  try {
+    const placeholders = ids.map((_, i) => `$${i + 1}`).join(", ");
+    const res = await db.query<{ id: string }>(
+      `SELECT id FROM launched_campaign_state WHERE id IN (${placeholders})`,
+      [...ids],
+    );
+    return new Set(res.rows.map((r) => r.id));
+  } catch (e) {
+    captureError(e, { source: "campaign-persist.findStoredCampaignIds" });
+    return null;
+  }
+}
+
 /** Test helper: drop durable rows + the per-business load guard. */
 export function clearCampaignStore(): void {
   businessLoads.clear();

@@ -26,7 +26,7 @@ import { validateId, validateString, validateNumber, validateEnum } from "@/lib/
 import { requireOwnership } from "@/lib/security/owner";
 import { eventPublisher } from "@/lib/realtime/publisher";
 import { findAction, findPlatform } from "@/lib/platforms";
-import { loadActiveLifecycles } from "@/lib/campaign-state-machine/persist";
+import { loadActiveLifecycles, findStoredCampaignIds } from "@/lib/campaign-state-machine/persist";
 import { getCampaignBusinesses } from "@/lib/campaign-business";
 import { pluginManager } from "@/lib/plugin-system";
 import {
@@ -157,7 +157,7 @@ async function listActiveForNonOwner(
         "Retry-After": "5",
       });
     }
-    campaigns = activeAcrossInstances(read.lifecycles);
+    campaigns = await activeAcrossInstances(read.lifecycles);
   }
 
   const total = campaigns.length;
@@ -174,19 +174,28 @@ async function listActiveForNonOwner(
 }
 
 /**
- * Every business's active campaigns: the durable rows, where this instance's
- * own copy of a campaign stands in for its row (it is what this instance's /c
- * page and submission checks go by), plus active campaigns only this
- * instance holds. Nothing is loaded into the manager, so a list never leaves
- * this instance holding a copy that goes stale when the campaign changes on
- * another one. Newest launch first, so pages stay put.
+ * Every business's active campaigns that have not run past their end date.
+ *
+ * A campaign's durable row is the truth: this instance's in-memory copy can be
+ * stale, because a campaign paused, resumed or ended on another instance
+ * changes only the row. An active campaign only this instance holds is added
+ * when the table has no row for it at all (its launch write has not landed);
+ * if that check fails, none is added, as they cannot be told from stale
+ * copies. Nothing is loaded into the manager. Newest launch first, so pages
+ * stay put.
  */
-function activeAcrossInstances(durable: CampaignLifecycle[]): CampaignLifecycle[] {
-  const byId = new Map<string, CampaignLifecycle>();
-  for (const row of durable) byId.set(row.id, campaignManager.getState(row.id) ?? row);
-  for (const held of campaignManager.listByState("active")) byId.set(held.id, held);
-  return [...byId.values()]
-    .filter((c) => c.state === "active")
+async function activeAcrossInstances(durableActive: CampaignLifecycle[]): Promise<CampaignLifecycle[]> {
+  const listed = new Map(durableActive.map((c) => [c.id, c]));
+  const heldOnly = campaignManager.listByState("active").filter((c) => !listed.has(c.id));
+  if (heldOnly.length > 0) {
+    const stored = await findStoredCampaignIds(heldOnly.map((c) => c.id));
+    for (const c of heldOnly) {
+      if (stored && !stored.has(c.id)) listed.set(c.id, c);
+    }
+  }
+  const now = Date.now();
+  return [...listed.values()]
+    .filter((c) => c.state === "active" && Date.parse(c.expiry.expiresAt) > now)
     .sort((a, b) => b.expiry.launchedAt.localeCompare(a.expiry.launchedAt) || a.id.localeCompare(b.id));
 }
 

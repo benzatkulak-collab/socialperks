@@ -47,9 +47,13 @@ async function get(path: string) {
   return { status: res.status, json: await res.json() };
 }
 
+const DAY = 86_400_000;
+const daysFromNow = (days: number) => new Date(Date.now() + days * DAY).toISOString();
+
 /**
- * A campaign another instance launched: its row is in the durable table, and
- * this instance's campaign manager has never held it.
+ * A campaign as another instance (or the cron) left it: its row is in the
+ * durable table, and this instance's campaign manager has never held it.
+ * Launched 10 days ago and ends in 20, unless `when` says otherwise.
  */
 async function launchedElsewhere(
   id: string,
@@ -57,7 +61,9 @@ async function launchedElsewhere(
   state: CampaignLifecycle["state"],
   actions: string[],
   reward: { allocated: number; type: "pct" | "dol" },
+  when: { launchedDaysAgo?: number; endsInDays?: number } = {},
 ): Promise<void> {
+  const launchedAt = daysFromNow(-(when.launchedDaysAgo ?? 10));
   await persistLifecycle({
     id,
     businessId,
@@ -66,8 +72,8 @@ async function launchedElsewhere(
     actions,
     budget: { allocated: reward.allocated, spent: 3, type: reward.type },
     completions: { current: 1, max: 40 },
-    expiry: { launchedAt: "2026-11-20T15:00:00.000Z", expiresAt: "2026-12-20T15:00:00.000Z" },
-    transitions: [{ from: "draft", to: "active", triggeredBy: "usr_test_owner", reason: "Launched", timestamp: "2026-11-20T15:00:00.000Z" }],
+    expiry: { launchedAt, expiresAt: daysFromNow(when.endsInDays ?? 20) },
+    transitions: [{ from: "draft", to: "active", triggeredBy: "usr_test_owner", reason: "Launched", timestamp: launchedAt }],
   } as CampaignLifecycle);
 }
 
@@ -104,9 +110,13 @@ beforeEach(async () => {
     createdAt: "2026-11-01T12:00:00.000Z",
   });
 
-  await launchedElsewhere(NAMED_ACTIVE, BIZ_NAMED, "active", ["ig_st", "tt_vd"], { allocated: 20, type: "pct" });
+  await launchedElsewhere(NAMED_ACTIVE, BIZ_NAMED, "active", ["ig_st", "tt_vd"], { allocated: 20, type: "pct" }, {
+    launchedDaysAgo: 5,
+  });
   await launchedElsewhere(NAMED_PAUSED, BIZ_NAMED, "paused", ["ig_rl"], { allocated: 10, type: "dol" });
-  await launchedElsewhere(NO_ACCOUNT_ACTIVE, BIZ_NO_ACCOUNT, "active", ["go_ph"], { allocated: 5, type: "dol" });
+  await launchedElsewhere(NO_ACCOUNT_ACTIVE, BIZ_NO_ACCOUNT, "active", ["go_ph"], { allocated: 5, type: "dol" }, {
+    launchedDaysAgo: 15,
+  });
 });
 
 describe("GET /api/v1/campaigns, for an account with no business, on an instance that has not seen the campaigns", () => {
@@ -154,16 +164,52 @@ describe("GET /api/v1/campaigns, for an account with no business, on an instance
     expect(listed(json).has("camp_test_launched_later")).toBe(true);
   });
 
-  it("goes by this instance's own copy: a campaign just paused here is not listed", async () => {
-    // This instance loaded the campaign (its /c page or a submission did),
-    // then its owner paused it here. The durable row still says active until
-    // that write lands.
+  it("goes by the stored row: a campaign this instance holds as active but that was paused elsewhere is not listed", async () => {
+    // This instance loaded the campaign (its /c page or a submission did).
     await ensureCampaignLoaded(NO_ACCOUNT_ACTIVE);
-    campaignManager.pause(NO_ACCOUNT_ACTIVE, "usr_test_other_owner", "Paused on this instance");
+    // Then its owner paused it on another instance, which wrote the row.
+    await launchedElsewhere(NO_ACCOUNT_ACTIVE, BIZ_NO_ACCOUNT, "paused", ["go_ph"], { allocated: 5, type: "dol" });
 
     const { json } = await get("/api/v1/campaigns?state=active&perPage=100");
 
     expect(sortedIds(json)).toEqual([NAMED_ACTIVE]);
+  });
+
+  it("goes by the stored row: a campaign this instance holds as paused but that was resumed elsewhere is listed", async () => {
+    await ensureCampaignLoaded(NAMED_PAUSED);
+    expect(campaignManager.getState(NAMED_PAUSED)?.state).toBe("paused");
+    await launchedElsewhere(NAMED_PAUSED, BIZ_NAMED, "active", ["ig_rl"], { allocated: 10, type: "dol" });
+
+    const { json } = await get("/api/v1/campaigns?state=active&perPage=100");
+
+    expect(sortedIds(json)).toEqual([NAMED_ACTIVE, NAMED_PAUSED, NO_ACCOUNT_ACTIVE].sort());
+  });
+
+  it("leaves out a campaign past its end date that nothing has marked expired yet", async () => {
+    await launchedElsewhere("camp_test_past_end", BIZ_NAMED, "active", ["ig_st"], { allocated: 10, type: "pct" }, {
+      launchedDaysAgo: 40,
+      endsInDays: -1,
+    });
+
+    const { json } = await get("/api/v1/campaigns?state=active&perPage=100");
+
+    expect(listed(json).has("camp_test_past_end")).toBe(false);
+  });
+
+  it("lists the newest launch first, across pages", async () => {
+    await launchedElsewhere("camp_test_newest", BIZ_NAMED, "active", ["ig_st"], { allocated: 10, type: "pct" }, {
+      launchedDaysAgo: 1,
+    });
+    await launchedElsewhere("camp_test_oldest", BIZ_NAMED, "active", ["ig_st"], { allocated: 10, type: "pct" }, {
+      launchedDaysAgo: 25,
+    });
+
+    const first = await get("/api/v1/campaigns?state=active&perPage=2&page=1");
+    const second = await get("/api/v1/campaigns?state=active&perPage=2&page=2");
+
+    expect(first.json.data.total).toBe(4);
+    expect([...listed(first.json).keys()]).toEqual(["camp_test_newest", NAMED_ACTIVE]);
+    expect([...listed(second.json).keys()]).toEqual([NO_ACCOUNT_ACTIVE, "camp_test_oldest"]);
   });
 
   it("lists an active campaign only this instance holds", async () => {

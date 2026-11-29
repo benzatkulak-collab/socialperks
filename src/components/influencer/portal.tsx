@@ -15,6 +15,7 @@ import type { SeedData, SeedInfluencer } from "@/lib/seed";
 import {
   type ListedCampaign,
   type MarketplaceCampaign,
+  MAX_ACTION_EFFORT,
   TIER_COLORS,
   perkLabel,
   toMarketplaceCampaign,
@@ -45,7 +46,7 @@ interface SubmissionEntry {
 /** One page of GET /api/v1/campaigns: the most the route returns at once. */
 const CAMPAIGNS_PER_LOAD = 100;
 
-/** The effort filter's band for a catalogue effort (0-3). */
+/** The effort filter's band for a catalogue effort (0 to MAX_ACTION_EFFORT). */
 function effortBand(effort: number): "low" | "medium" | "high" {
   return effort <= 1 ? "low" : effort === 2 ? "medium" : "high";
 }
@@ -120,6 +121,8 @@ export function InfluencerPortal({
   // be read is "failed", which the tab never shows as "no campaigns".
   const [marketplaceCampaigns, setMarketplaceCampaigns] = useState<MarketplaceCampaign[]>([]);
   const [campaignsTotal, setCampaignsTotal] = useState(0);
+  // How many the server listed in this read; the tab may offer fewer.
+  const [campaignsListed, setCampaignsListed] = useState(0);
   const [campaignsStatus, setCampaignsStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [campaignsAttempt, setCampaignsAttempt] = useState(0);
 
@@ -135,6 +138,7 @@ export function InfluencerPortal({
         if (!Array.isArray(listed)) throw new Error("No campaign list in the answer");
         if (cancelled) return;
         setMarketplaceCampaigns((listed as ListedCampaign[]).flatMap((c) => toMarketplaceCampaign(c) ?? []));
+        setCampaignsListed(listed.length);
         setCampaignsTotal(typeof json.data?.total === "number" ? json.data.total : listed.length);
         setCampaignsStatus("ready");
       } catch {
@@ -173,11 +177,12 @@ export function InfluencerPortal({
 
   const portalTabs = useMemo(() => [
     { id: "dashboard", label: "Dashboard" },
-    { id: "discover", label: "Discover", count: marketplaceCampaigns.length },
+    // No count until the list has been read: a failed read is not "0".
+    { id: "discover", label: "Discover", count: campaignsStatus === "ready" ? marketplaceCampaigns.length : undefined },
     { id: "earnings", label: "Earnings", count: submissions.length || undefined },
     { id: "wallet", label: "Wallet", count: walletAvailableBalance > 0 ? walletAvailableBalance : undefined },
     { id: "profile", label: "Profile" },
-  ], [marketplaceCampaigns.length, submissions.length, walletAvailableBalance]);
+  ], [campaignsStatus, marketplaceCampaigns.length, submissions.length, walletAvailableBalance]);
 
   // Memoized computed stats
   const totalEarned = useMemo(
@@ -440,8 +445,8 @@ export function InfluencerPortal({
             <h1 className="font-heading text-2xl italic mb-1 sm:text-3xl">Discover Campaigns</h1>
             <p className="text-sm text-brand-dim mb-4 sm:mb-6">
               {campaignsStatus === "ready"
-                ? campaignsTotal > marketplaceCampaigns.length
-                  ? `The ${marketplaceCampaigns.length} newest of ${campaignsTotal} live campaigns`
+                ? campaignsTotal > campaignsListed
+                  ? `From the ${campaignsListed} newest of ${campaignsTotal} live campaigns`
                   : `${marketplaceCampaigns.length} live ${marketplaceCampaigns.length === 1 ? "campaign" : "campaigns"}`
                 : "Campaigns businesses have launched"}
             </p>
@@ -463,10 +468,17 @@ export function InfluencerPortal({
               </Card>
             )}
 
-            {campaignsStatus === "ready" && marketplaceCampaigns.length === 0 && (
+            {campaignsStatus === "ready" && campaignsListed === 0 && (
               <Card className="text-center py-10">
                 <div className="text-sm font-bold mb-1">No business has a live campaign right now.</div>
                 <div className="text-xs text-brand-dim">When a business launches one, it shows here.</div>
+              </Card>
+            )}
+
+            {campaignsStatus === "ready" && campaignsListed > 0 && marketplaceCampaigns.length === 0 && (
+              <Card className="text-center py-10">
+                <div className="text-sm font-bold mb-1">None of the live campaigns can be done from the portal yet.</div>
+                <div className="text-xs text-brand-dim">Their actions are not ones the portal can take proof for.</div>
               </Card>
             )}
 
@@ -531,7 +543,7 @@ export function InfluencerPortal({
                             <span key={a.id} className="px-2 py-0.5 rounded-md bg-brand-elevated text-3xs text-brand-text">{a.label}</span>
                           ))}
                           <span className="px-2 py-0.5 rounded-md bg-brand-elevated text-3xs text-brand-muted">
-                            Effort: {"\u25CF".repeat(campaign.effortLevel)}{"\u25CB".repeat(3 - campaign.effortLevel)}
+                            Effort: {"\u25CF".repeat(campaign.effortLevel)}{"\u25CB".repeat(MAX_ACTION_EFFORT - campaign.effortLevel)}
                           </span>
                         </div>
                         <div className="text-3xs text-brand-muted mt-2">

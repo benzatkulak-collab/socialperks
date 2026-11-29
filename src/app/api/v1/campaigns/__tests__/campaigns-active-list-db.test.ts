@@ -44,8 +44,8 @@ const ACTIVE_ROW = {
   completions: "2",
   max_completions: "25",
   ftc_disclosures: null,
-  launched_at: new Date("2026-11-20T15:00:00.000Z"),
-  expires_at: new Date("2026-12-20T15:00:00.000Z"),
+  launched_at: new Date(Date.now() - 10 * 86_400_000),
+  expires_at: new Date(Date.now() + 20 * 86_400_000),
   transitions: "[]",
 };
 
@@ -74,6 +74,18 @@ async function listAsInfluencer(path = "/api/v1/campaigns?state=active&perPage=1
       headers: { authorization: `Bearer ${token}`, "x-nf-client-connection-ip": `10.8.0.${ip}` },
     }),
   );
+}
+
+/** An active campaign this instance launched; whether its row was written is up to each test. */
+function heldOnlyHere(): void {
+  campaignManager.launch("camp_test_held_here", "biz_test_db", {
+    name: "Test campaign held here",
+    budgetAllocated: 8,
+    budgetType: "dol",
+    maxCompletions: 10,
+    expiresInDays: 30,
+    actions: ["ig_st"],
+  });
 }
 
 beforeEach(() => {
@@ -109,6 +121,31 @@ describe("GET /api/v1/campaigns, for an account with no business, read from Post
     expect(res.status).toBe(503);
     expect((await res.json()).error.code).toBe("SERVICE_UNAVAILABLE");
     expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
+  });
+
+  it("lists an active campaign only this instance holds when the table has no row for it", async () => {
+    heldOnlyHere();
+    // No active rows, and no row for the held campaign: the default database.
+
+    const json = await (await listAsInfluencer()).json();
+
+    expect(json.data.campaigns.map((c: { id: string }) => c.id)).toEqual(["camp_test_held_here"]);
+    const idCheck = dbQuery.mock.calls.find(([sql]) => /where id in/i.test(sql as string));
+    expect(idCheck?.[1]).toEqual(["camp_test_held_here"]);
+  });
+
+  it("leaves out a campaign only this instance holds when its row cannot be checked", async () => {
+    heldOnlyHere();
+    dbQuery.mockImplementation(async (sql: string) => {
+      if (/where id in/i.test(sql)) throw new Error("connection terminated");
+      return { rows: [], rowCount: 0, duration: 0 };
+    });
+
+    const res = await listAsInfluencer();
+    const json = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(json.data.campaigns).toEqual([]);
   });
 
   it("answers an empty list when the read works and finds no active campaign", async () => {

@@ -157,6 +157,44 @@ describe("the Discover tab", () => {
     expect(api.sent("GET /api/v1/campaigns")).toHaveLength(2);
   });
 
+  it("shows a campaign whose only action is the catalogue's hardest", async () => {
+    fakeApi({
+      "GET /api/v1/submissions": noSubmissions,
+      "GET /api/v1/campaigns": [campaignsAnswer([{ ...PHOTO_CAMPAIGN, id: "camp_test_full_review", name: "A full review video", actions: ["yt_rv"] }])],
+    });
+
+    renderPortal();
+
+    const card = (await screen.findByText("A full review video")).closest("[data-campaign-id]") as HTMLElement;
+    expect(within(card).getByText("YouTube Full Review")).toBeInTheDocument();
+    expect(screen.queryByText(/could not be shown|Something went wrong/i)).not.toBeInTheDocument();
+  });
+
+  it("shows no campaign count on the tab until the list has been read", async () => {
+    fakeApi({
+      "GET /api/v1/submissions": noSubmissions,
+      "GET /api/v1/campaigns": [errorWith(503, "SERVICE_UNAVAILABLE", "Campaigns cannot be read right now. Retry shortly.")],
+    });
+
+    renderPortal();
+    await screen.findByText("Campaigns could not be loaded.");
+
+    expect(screen.getByRole("tab", { name: /Discover/ }).textContent).toBe("Discover");
+  });
+
+  it("does not say no business has a live campaign when it listed some the portal cannot offer", async () => {
+    fakeApi({
+      "GET /api/v1/submissions": noSubmissions,
+      "GET /api/v1/campaigns": [campaignsAnswer([{ ...PHOTO_CAMPAIGN, actions: ["not_a_catalogue_action"] }])],
+    });
+
+    renderPortal();
+
+    expect(await screen.findByText("None of the live campaigns can be done from the portal yet.")).toBeInTheDocument();
+    expect(screen.queryByText("No business has a live campaign right now.")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Apply" })).not.toBeInTheDocument();
+  });
+
   it("asks for active campaigns only", async () => {
     const api = fakeApi({
       "GET /api/v1/submissions": noSubmissions,

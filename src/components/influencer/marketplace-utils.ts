@@ -1,4 +1,4 @@
-import { findAction } from "@/lib/platforms";
+import { ALL_ACTIONS, findAction } from "@/lib/platforms";
 
 /** One action a campaign allows, named as the platform catalogue names it. */
 export interface MarketplaceAction {
@@ -9,7 +9,7 @@ export interface MarketplaceAction {
   platformId: string;
   platformName: string;
   platformIcon: string;
-  /** The catalogue's effort for the action, 0 (a tap) to 3 (a produced post). */
+  /** The catalogue's effort for the action, from 0 (a tap) to MAX_ACTION_EFFORT. */
   effort: number;
 }
 
@@ -30,7 +30,7 @@ export interface MarketplaceCampaign {
   platform: string;
   /** The platforms its actions are on, for the platform filter. */
   platforms: string[];
-  /** The least effort any of its actions takes (catalogue scale, 0-3). */
+  /** The least effort any of its actions takes, on the catalogue's scale. */
   effortLevel: number;
   expiresAt: string;
   /** Approvals left before the campaign is full; null when it has no limit. */
@@ -48,6 +48,9 @@ export interface ListedCampaign {
   completions?: { current: number; max: number | null } | null;
   expiry: { expiresAt: string };
 }
+
+/** The catalogue's hardest action's effort: the top of the effort scale. */
+export const MAX_ACTION_EFFORT = Math.max(...ALL_ACTIONS.map((a) => a.effort));
 
 export const TIER_COLORS: Record<string, string> = {
   micro: "#22D3EE",

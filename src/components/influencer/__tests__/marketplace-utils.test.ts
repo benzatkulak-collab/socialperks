@@ -44,6 +44,10 @@ describe("toMarketplaceCampaign", () => {
     expect(card.actions.map((a) => a.id)).toEqual(["go_ph"]);
   });
 
+  it("keeps the catalogue's effort as it is, up to its hardest action", () => {
+    expect(toMarketplaceCampaign(listed({ actions: ["yt_rv"] }))!.effortLevel).toBe(5);
+  });
+
   it("offers no campaign whose reward it cannot word", () => {
     expect(toMarketplaceCampaign(listed({ budget: { allocated: 10, type: "points" } }))).toBeNull();
   });
