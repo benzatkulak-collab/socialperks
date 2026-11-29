@@ -125,6 +125,21 @@ interface RestCallMeta {
     /** ISO timestamp when the window resets. */
     resetAt: string | null;
   };
+  /** The answer's Retry-After, in seconds from now; null without one. */
+  retryAfterSeconds: number | null;
+}
+
+/**
+ * A Retry-After value (seconds, or an HTTP date) as seconds from `now`. Null
+ * when it is absent or unreadable.
+ */
+function retryAfterSeconds(value: string | null, now = Date.now()): number | null {
+  if (value === null) return null;
+  const v = value.trim();
+  if (/^\d+$/.test(v)) return Number(v);
+  const at = Date.parse(v);
+  if (Number.isNaN(at)) return null;
+  return Math.max(0, Math.ceil((at - now) / 1000));
 }
 
 /**
@@ -174,27 +189,29 @@ async function callRestApiWithMeta(
     body = { status: res.status, body: await res.text() };
   }
 
-  return { body, meta: { status: res.status, durationMs, rateLimit } };
+  return {
+    body,
+    meta: { status: res.status, durationMs, rateLimit, retryAfterSeconds: retryAfterSeconds(res.headers.get("Retry-After")) },
+  };
 }
 
 /**
- * Tools call this. It auto-captures RestCallMeta into the surrounding
- * tool/call context (if a _captureMeta hook is present) so the outer
- * handler can attach rate-limit + duration info to the response
- * envelope. Tools don't need to know any of this — they just call
- * callRestApi the same way as before.
+ * Tools call this. It captures RestCallMeta into the surrounding tool/call
+ * context (its _captureMeta hook) so the outer handler can attach the
+ * answer's status, rate-limit state, retry time and duration to the result,
+ * and mark a 5xx answer as an error.
  *
- * The ctx parameter is optional so existing tool signatures (the
- * ones from before the cost meter landed) keep working unchanged.
+ * Every tool passes its ctx: a call without it records nothing, so its
+ * result would report no status and could never be marked as an error.
  */
 async function callRestApi(
   baseUrl: string,
   path: string,
-  init: RequestInit & { authHeader?: string | null } = {},
-  ctx?: { _captureMeta?: (meta: RestCallMeta) => void }
+  init: RequestInit & { authHeader?: string | null },
+  ctx: { _captureMeta?: (meta: RestCallMeta) => void }
 ): Promise<unknown> {
   const { body, meta } = await callRestApiWithMeta(baseUrl, path, init);
-  ctx?._captureMeta?.(meta);
+  ctx._captureMeta?.(meta);
   return body;
 }
 
@@ -216,8 +233,13 @@ interface CostMeta {
     resetAt: string | null;
   } | null;
   /** Downstream HTTP status (if any) — lets agents distinguish a
-   * tool that "succeeded" from MCP's POV but returned a 4xx body. */
+   * tool that "succeeded" from MCP's POV but returned a 4xx body. A 5xx
+   * status also marks the result `isError: true`. */
   downstreamStatus: number | null;
+  /** How long the downstream answer asked the caller to wait before
+   * retrying (its Retry-After), in seconds; null when it did not ask.
+   * Comes with a 503 when something the answer needs could not be read. */
+  retryAfterSeconds: number | null;
 }
 
 function buildCostMeta(args: {
@@ -230,6 +252,7 @@ function buildCostMeta(args: {
     cost: args.tool.cost,
     rateLimit: args.downstream?.rateLimit ?? null,
     downstreamStatus: args.downstream?.status ?? null,
+    retryAfterSeconds: args.downstream?.retryAfterSeconds ?? null,
   };
 }
 
@@ -408,7 +431,7 @@ const TOOLS: Tool[] = [
         method: "POST",
         body: JSON.stringify(args),
         authHeader: ctx.authHeader,
-      });
+      }, ctx);
     },
   },
   {
@@ -453,7 +476,7 @@ const TOOLS: Tool[] = [
         method: "POST",
         body: JSON.stringify(args),
         authHeader: ctx.authHeader,
-      });
+      }, ctx);
     },
   },
   {
@@ -486,7 +509,7 @@ const TOOLS: Tool[] = [
         method: "POST",
         body: JSON.stringify(args),
         authHeader: ctx.authHeader,
-      });
+      }, ctx);
     },
   },
   {
@@ -517,7 +540,7 @@ const TOOLS: Tool[] = [
       const qs = params.toString();
       return callRestApi(ctx.baseUrl, `/api/v1/submissions${qs ? `?${qs}` : ""}`, {
         authHeader: ctx.authHeader,
-      });
+      }, ctx);
     },
   },
   {
@@ -542,7 +565,8 @@ const TOOLS: Tool[] = [
       return callRestApi(
         ctx.baseUrl,
         `/api/v1/campaigns?id=${encodeURIComponent(id)}&includeStats=true`,
-        { authHeader: ctx.authHeader }
+        { authHeader: ctx.authHeader },
+        ctx
       );
     },
   },
@@ -635,7 +659,10 @@ async function handleRpc(
 
         return rpcResult(id, {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-          isError: false,
+          // A 5xx answer is a failed call: the route could not answer (its
+          // body says why, and _meta.retryAfterSeconds when to try again).
+          // A 4xx answer is still a result: its body names the refusal.
+          isError: (costMeta.downstreamStatus ?? 0) >= 500,
           // _meta is the MCP-spec-permitted free-form field on tool
           // results. Agents read it (or ignore it) without breaking
           // protocol conformance.

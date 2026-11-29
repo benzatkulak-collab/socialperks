@@ -90,13 +90,22 @@ returns the full schema + each tool's cost model.
       "remaining": 94,
       "resetAt": "2026-05-16T17:00:00Z"
     },
-    "downstreamStatus": 200
+    "downstreamStatus": 200,
+    "retryAfterSeconds": null
   }
 }
 ```
 
 Read `_meta.cost` from the manifest **before** invoking to budget;
 verify `_meta.rateLimit` **after** to detect headroom exhaustion.
+
+`_meta.downstreamStatus` is what the REST route behind the tool answered.
+A 4xx answer is still a result (`isError: false`): its body names the
+refusal. A 5xx answer means the route could not answer, so the result has
+`isError: true`. When the route asked the caller to wait (a `503` with
+`Retry-After`, for example when a campaign could not be read),
+`_meta.retryAfterSeconds` says for how long. Retry after that many seconds:
+nothing was refused.
 
 ### 2. OpenAPI 3.1 spec (recommended for code-gen agents)
 

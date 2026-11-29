@@ -49,7 +49,7 @@ Valid scopes: `read.campaigns`, `read.submissions`, `read.analytics`, `write.cam
 
 ## Cost meter
 
-Every `tools/call` response on the MCP server includes a `_meta` block with `durationMs`, `cost` (free / plan-counted / cash-moving), `rateLimit`, and `downstreamStatus`. Agents should read the manifest's `_meta.cost` before invoking to budget, and the per-call `_meta.rateLimit` after to detect headroom exhaustion.
+Every `tools/call` response on the MCP server includes a `_meta` block with `durationMs`, `cost` (free / plan-counted / cash-moving), `rateLimit`, `downstreamStatus` and `retryAfterSeconds`. Agents should read the manifest's `_meta.cost` before invoking to budget, and the per-call `_meta.rateLimit` after to detect headroom exhaustion. A 5xx downstream answer sets `isError: true`; when `retryAfterSeconds` is a number, retry after that many seconds (nothing was refused). A 4xx answer stays `isError: false`, with the refusal in the body.
 
 ## User audit surfaces
 
