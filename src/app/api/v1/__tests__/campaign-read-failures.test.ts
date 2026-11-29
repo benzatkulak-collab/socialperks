@@ -35,6 +35,7 @@ import { campaignManager } from "@/lib/campaign-state-machine";
 import { __resetCampaignHydrationForTests } from "@/lib/campaign-state-machine/persist";
 import { clearStore as clearSubmissions } from "@/lib/submissions";
 import { getPlanLimits } from "@/lib/billing/enforcement";
+import { __resetSubscriptionsForTests } from "@/lib/billing/store";
 
 const BIZ = "biz_test_campaign_reads";
 const OWNER = "usr_test_campaign_reads_owner";
@@ -147,6 +148,7 @@ beforeEach(() => {
   // A new instance: nothing in memory, nothing loaded yet.
   campaignManager._reset();
   __resetCampaignHydrationForTests();
+  __resetSubscriptionsForTests();
   clearSubmissions();
 });
 

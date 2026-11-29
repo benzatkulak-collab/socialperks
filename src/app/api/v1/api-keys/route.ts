@@ -11,7 +11,7 @@
 
 import type { NextRequest } from "next/server";
 import { ok, err, requireAuth,
-  requireCsrf, rateLimit, parseBody, withTiming, requireApiKeysLoaded } from "../_shared";
+  requireCsrf, rateLimit, parseBody, withTiming, requireApiKeysLoaded, subscriptionsUnavailable } from "../_shared";
 import { createApiKey, listApiKeysForBusiness } from "@/lib/auth/api-keys";
 import { getBusinessPlan, checkFeatureAccess } from "@/lib/billing/enforcement";
 import { hydrateSubscriptions } from "@/lib/billing/store";
@@ -84,7 +84,8 @@ export const POST = withTiming(async (req: NextRequest) => {
   // never loses the ability to see or revoke credentials it already issued.
   // Warm the subscription cache so a paying customer on a cold serverless
   // instance isn't mis-read as "free" and wrongly blocked. Idempotent + cached.
-  await hydrateSubscriptions();
+  // If the read failed, the plan is not known: retry, not "a Pro feature".
+  if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
   const plan = getBusinessPlan(user.businessId);
   if (!checkFeatureAccess(plan, "api")) {
     return err(

@@ -18,7 +18,7 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err } from "../../_shared";
+import { ok, err, serviceUnavailable } from "../../_shared";
 import { db, InMemoryConnection } from "@/lib/db/connection";
 import { logger } from "@/lib/logging";
 import { constantTimeEqual } from "@/lib/security/order-by";
@@ -92,12 +92,22 @@ export async function GET(req: NextRequest) {
   //    resolved via the billing/subscription store (warmed from
   //    business_subscriptions), NOT a `businesses` JOIN — the seeded businesses
   //    table is keyed by uuid while real businesses/campaigns use TEXT ids.
+  //
+  //    Warm the in-memory subscription cache from Postgres first; getBusinessPlan
+  //    reads it synchronously and would otherwise report "free" for everyone on
+  //    a cold cron lambda, wrongly pausing paid customers' campaigns. If that
+  //    read failed, no plan is known: pause nothing, and answer 503 so the run
+  //    fails visibly instead of reporting "nothing over the limit".
+  if (!(await hydrateSubscriptions())) {
+    logger.error("campaign-sweeps over-limit pause skipped: subscriptions could not be read", {
+      archived,
+      nearCapacity,
+    });
+    return serviceUnavailable(
+      `Subscriptions could not be read, so no campaign over its plan's limit was paused (archived ${archived}, near capacity ${nearCapacity}). Retry shortly.`,
+    );
+  }
   try {
-    // Warm the in-memory subscription cache from Postgres; getBusinessPlan reads
-    // it synchronously and would otherwise report "free" for everyone on a cold
-    // cron lambda, wrongly pausing paid customers' campaigns.
-    await hydrateSubscriptions();
-
     const actives = await db.query<{ id: string; business_id: string }>(
       `SELECT id, business_id
        FROM launched_campaign_state
