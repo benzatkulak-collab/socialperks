@@ -219,6 +219,14 @@ campaigns, and the actions each one accepts, take submissions.
 `read.campaigns`, `read.submissions`, `read.analytics`,
 `write.campaigns`, `write.submissions`, `review.submissions`.
 
+**Approving and rejecting needs `review.submissions`.** It gives the key
+the `review` permission, which approves and rejects your business's
+submissions, including proof the agent filed itself, and changes nothing
+else. `write.*` scopes do not include it: a key without `review` is
+refused `403 API_KEY_CANNOT_REVIEW` (`reviewSubmission`,
+`POST /api/v1/submissions/review`). A key made in the dashboard gets it
+when the owner ticks **review**.
+
 **Available example:**
 [`examples/full-flow.ts`](./examples/full-flow.ts) — TypeScript, ~200
 lines, no Anthropic SDK. Runs the entire flow including a local

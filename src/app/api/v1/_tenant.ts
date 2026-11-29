@@ -11,7 +11,7 @@
  */
 
 import type { NextRequest, NextResponse } from "next/server";
-import { getUser, err, unauthenticated, type AuthUser } from "./_shared";
+import { getUser, err, unauthenticated, type AuthUser, type KeyPermission } from "./_shared";
 import {
   getTenantContext,
   assertTenantAccess,
@@ -27,15 +27,17 @@ import {
  * Returns a tuple of { user, tenant } or a NextResponse error.
  *
  * This combines auth + tenant resolution in one call so routes don't need
- * to repeat the boilerplate.
+ * to repeat the boilerplate. `keyNeeds` is the permission an API key needs
+ * for this request when it is not a read (see getUser).
  */
 export function withTenant(
-  req: NextRequest
+  req: NextRequest,
+  keyNeeds: KeyPermission = "write"
 ): { user: AuthUser; tenant: TenantContext } | NextResponse {
   // Step 1: Authenticate
-  const user = getUser(req);
+  const user = getUser(req, keyNeeds);
   if (!user) {
-    return unauthenticated(req);
+    return unauthenticated(req, keyNeeds);
   }
 
   // Step 2: Derive tenant context

@@ -51,7 +51,7 @@ export const GLOSSARY_ENTRIES: GlossaryEntry[] = [
   ),
   entry(
     "API key",
-    "A long-lived credential (sp_live_...) that machine clients send via the x-api-key header to authenticate against Social Perks. Keys are minted by humans signing in to /dashboard/api-keys, displayed exactly once on creation, stored only as SHA-256 hashes, and can be scoped (read, write, admin) and revoked at any time. Keys cannot mint other keys.",
+    "A long-lived credential (sp_live_...) that machine clients send via the x-api-key header to authenticate against Social Perks. Keys are minted by humans signing in to /dashboard/api-keys, displayed exactly once on creation, stored only as SHA-256 hashes, and can be scoped (read, write, review, admin) and revoked at any time. Keys cannot mint other keys.",
     { category: "agents", related: ["jwt", "ai-agent"] }
   ),
   entry(

@@ -231,7 +231,7 @@ Whose submission it is:
 
 | Field | Value |
 |-------|-------|
-| Auth | Bearer token |
+| Auth | Bearer token, or an API key with the `review` permission (`write` alone is refused 403 `API_KEY_CANNOT_REVIEW`) |
 | Rate limit | standard |
 
 **Body:**
