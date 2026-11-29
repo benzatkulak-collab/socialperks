@@ -10,7 +10,8 @@
  *
  * Rate limit: relaxed
  * Auth: required, and every answer is limited to the caller's own data unless
- * the caller is the founder (role "admin"):
+ * the caller is the founder (role "admin" with no business; an admin login
+ * that belongs to a business counts as that business):
  *   - similar_businesses, overlapping_audiences, cross_promotions: only for
  *     the named business's own login or API key;
  *   - viral_campaigns: a business gets only its own campaigns; an account
@@ -49,12 +50,21 @@ const QUERY_TYPES = [
 type QueryType = (typeof QUERY_TYPES)[number];
 
 /**
+ * The founder: an admin login with no business of its own. An admin login
+ * that belongs to a business counts as that business, as in the events and
+ * review routes.
+ */
+function isFounder(user: AuthUser): boolean {
+  return user.role === "admin" && !user.businessId;
+}
+
+/**
  * May this caller ask about the named business's relationships? Only the
  * business itself or the founder. Fails closed: an account with no business
  * (an influencer, a customer) matches no business.
  */
 function mayAskAbout(user: AuthUser, businessId: string): boolean {
-  return user.role === "admin" || user.businessId === businessId;
+  return isFounder(user) || user.businessId === businessId;
 }
 
 function notYourBusiness() {
@@ -139,11 +149,11 @@ export const GET = withTiming(async (req: NextRequest) => {
       }
 
       // The founder ranks every business's campaigns, a business only its own.
-      if (auth.role === "admin") return ok(getViralCampaigns(limit));
+      if (isFounder(auth)) return ok(getViralCampaigns("all", limit));
       if (!auth.businessId) {
         return err("FORBIDDEN", "You can only ask about your own business's campaigns", 403);
       }
-      return ok(getViralCampaigns(limit, auth.businessId));
+      return ok(getViralCampaigns({ businessId: auth.businessId }, limit));
     }
 
     case "influencer_network": {
@@ -155,7 +165,7 @@ export const GET = withTiming(async (req: NextRequest) => {
       if (!v.success) return err("INVALID_INFLUENCER_ID", v.error, 400);
       // The answer names other businesses and their campaigns, so it is the
       // influencer's own, or the founder's.
-      if (auth.role !== "admin" && auth.id !== v.data) {
+      if (!isFounder(auth) && auth.id !== v.data) {
         return err("FORBIDDEN", "You can only ask about your own network", 403);
       }
 

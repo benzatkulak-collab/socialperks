@@ -1,8 +1,10 @@
 /**
  * GET /api/v1/graph answers three questions about one business named in the
  * query (`similar_businesses`, `overlapping_audiences`, `cross_promotions`).
- * Only that business, or the founder (role "admin"), may ask them:
+ * Only that business, or the founder (role "admin" with no business), may ask
+ * them:
  *   - a business naming another business        → 403
+ *   - an admin login that belongs to a business  → as that business
  *   - a signed-in account with no business       → 403
  *   - a business naming itself, or the founder   → 200
  * The other two questions (`viral_campaigns`, `influencer_network`) are tested
@@ -29,6 +31,8 @@ interface Caller {
 const ownerOfB1: Caller = { sub: "usr_test_owner_b1", role: "business", businessId: "b1" };
 const influencer: Caller = { sub: "usr_test_influencer", role: "influencer", businessId: null };
 const founder: Caller = { sub: "usr_test_founder", role: "admin", businessId: null };
+/** An admin login that belongs to a business counts as that business, not as the founder. */
+const adminOfB1: Caller = { sub: "usr_test_admin_b1", role: "admin", businessId: "b1" };
 
 let ipCounter = 0;
 
@@ -77,6 +81,19 @@ describe("GET /api/v1/graph — a signed-in account with no business", () => {
     const { status, json } = await graph(`type=${type}&businessId=b1`, influencer);
     expect(status).toBe(403);
     expect(json.success).toBe(false);
+  });
+});
+
+describe("GET /api/v1/graph — an admin login that belongs to a business", () => {
+  it.each(BUSINESS_QUERIES)("is refused %s about another business", async (type) => {
+    const { status, json } = await graph(`type=${type}&businessId=b2`, adminOfB1);
+    expect(status).toBe(403);
+    expect(json.success).toBe(false);
+  });
+
+  it.each(BUSINESS_QUERIES)("is answered %s about its own business", async (type) => {
+    const { status } = await graph(`type=${type}&businessId=b1`, adminOfB1);
+    expect(status).toBe(200);
   });
 });
 

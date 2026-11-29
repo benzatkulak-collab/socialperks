@@ -1,11 +1,13 @@
 /**
  * GET /api/v1/graph's two questions that span the whole platform:
- *   - `viral_campaigns` ranks campaigns. The founder (role "admin") sees every
- *     business's; a business sees only its own; an account with no business
- *     is refused.
+ *   - `viral_campaigns` ranks campaigns. The founder (role "admin" with no
+ *     business) sees every business's; a business sees only its own, whether
+ *     it asks with a login, an admin login of its own, or an API key; an
+ *     account with no business is refused.
  *   - `influencer_network` maps one influencer's businesses, campaigns and
  *     community. It is answered for that influencer's own account or the
- *     founder, and refused for everyone else (another influencer, a business).
+ *     founder, and refused for everyone else (another influencer, a business,
+ *     a business's admin login or API key).
  *
  * The graph is built once, on the module's first request, so every campaign
  * and submission below is created before any request is made.
@@ -20,6 +22,7 @@ import { GET } from "../route";
 import { signJWT } from "@/lib/auth";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { createSubmission, reviewSubmission, clearStore as clearSubmissions } from "@/lib/submissions";
+import { createApiKey } from "@/lib/auth/api-keys";
 
 const B1_CAMPAIGN = "camp_test_graph_b1";
 const B2_CAMPAIGN = "camp_test_graph_b2";
@@ -34,7 +37,11 @@ const ownerOfB1: Caller = { sub: "usr_test_owner_b1", role: "business", business
 const ownerOfB2: Caller = { sub: "usr_test_owner_b2", role: "business", businessId: "b2" };
 const influencerI1: Caller = { sub: "i1", role: "influencer", businessId: null };
 const founder: Caller = { sub: "usr_test_founder", role: "admin", businessId: null };
+/** An admin login that belongs to a business counts as that business, not as the founder. */
+const adminOfB1: Caller = { sub: "usr_test_admin_b1", role: "admin", businessId: "b1" };
 
+let b1Key: string;
+let b2Key: string;
 let ipCounter = 0;
 
 async function graph(query: string, who: Caller) {
@@ -51,6 +58,20 @@ async function graph(query: string, who: Caller) {
       headers: {
         authorization: `Bearer ${token}`,
         "x-nf-client-connection-ip": `10.9.0.${ipCounter}`,
+      },
+    }),
+  );
+  return { status: res.status, json: await res.json() };
+}
+
+/** The same request made with a business's read-only API key. */
+async function graphWithKey(query: string, plaintext: string) {
+  ipCounter += 1;
+  const res = await GET(
+    new NextRequest(`http://localhost/api/v1/graph?${query}`, {
+      headers: {
+        "x-api-key": plaintext,
+        "x-nf-client-connection-ip": `10.9.1.${ipCounter}`,
       },
     }),
   );
@@ -88,6 +109,8 @@ beforeAll(async () => {
   await approvedSubmission(B2_CAMPAIGN, "i1");
   await approvedSubmission(B2_CAMPAIGN, "i2");
   await approvedSubmission(B1_CAMPAIGN, "i3");
+  b1Key = createApiKey({ businessId: "b1", agentName: "graph-test-agent-b1", permissions: ["read"] }).plaintext;
+  b2Key = createApiKey({ businessId: "b2", agentName: "graph-test-agent-b2", permissions: ["read"] }).plaintext;
 });
 
 describe("GET /api/v1/graph?type=viral_campaigns", () => {
@@ -125,6 +148,18 @@ describe("GET /api/v1/graph?type=viral_campaigns", () => {
     expect(status).toBe(403);
     expect(json.success).toBe(false);
   });
+
+  it("gives an admin login that belongs to a business only that business's campaigns", async () => {
+    const { status, json } = await graph("type=viral_campaigns", adminOfB1);
+    expect(status).toBe(200);
+    expect(campaignIds(json)).toEqual([B1_CAMPAIGN]);
+  });
+
+  it("gives a business's API key only that business's campaigns", async () => {
+    const { status, json } = await graphWithKey("type=viral_campaigns", b2Key);
+    expect(status).toBe(200);
+    expect(campaignIds(json)).toEqual([B2_CAMPAIGN]);
+  });
 });
 
 describe("GET /api/v1/graph?type=influencer_network", () => {
@@ -140,8 +175,20 @@ describe("GET /api/v1/graph?type=influencer_network", () => {
     expect(json.success).toBe(false);
   });
 
-  it("refuses a business asking about an influencer", async () => {
-    const { status, json } = await graph("type=influencer_network&influencerId=i1", ownerOfB1);
+  it("refuses a business asking about an influencer, even one in its own campaign", async () => {
+    const { status, json } = await graph("type=influencer_network&influencerId=i3", ownerOfB1);
+    expect(status).toBe(403);
+    expect(json.success).toBe(false);
+  });
+
+  it("refuses an admin login that belongs to a business", async () => {
+    const { status, json } = await graph("type=influencer_network&influencerId=i3", adminOfB1);
+    expect(status).toBe(403);
+    expect(json.success).toBe(false);
+  });
+
+  it("refuses a business's API key", async () => {
+    const { status, json } = await graphWithKey("type=influencer_network&influencerId=i3", b1Key);
     expect(status).toBe(403);
     expect(json.success).toBe(false);
   });
