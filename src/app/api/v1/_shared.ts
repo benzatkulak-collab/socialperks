@@ -67,6 +67,19 @@ export function err(
   );
 }
 
+/** How long a caller told to retry should wait first, in seconds (Retry-After). */
+export const RETRY_AFTER_SECONDS = 5;
+
+/**
+ * 503 with Retry-After: something the answer depends on could not be read
+ * (the database failed or did not answer). Nothing was refused, so the caller
+ * should retry. A read that failed is never answered as "not found", "not
+ * yours", or a list that leaves out what could not be read.
+ */
+export function serviceUnavailable(message: string): NextResponse {
+  return err("SERVICE_UNAVAILABLE", message, 503, { "Retry-After": String(RETRY_AFTER_SECONDS) });
+}
+
 // ─── Auth Helper ─────────────────────────────────────────────────────────────
 
 export interface AuthUser {

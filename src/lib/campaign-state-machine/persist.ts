@@ -230,14 +230,16 @@ export async function loadLifecycle(campaignId: string): Promise<CampaignLifecyc
   return read.ok ? read.lifecycle : null;
 }
 
+/** A read of a business's campaigns that tells "none" ([]) apart from a read that failed. */
+export type BusinessCampaignsRead = { ok: true; lifecycles: CampaignLifecycle[] } | { ok: false };
+
 /** Load all of a business's campaigns as full lifecycles (for cold-start hydration). */
-export async function loadLifecyclesForBusiness(businessId: string): Promise<CampaignLifecycle[]> {
+export async function loadLifecyclesForBusinessChecked(businessId: string): Promise<BusinessCampaignsRead> {
   const store = getInMemoryStore();
   if (store) {
-    return (
-      store.selectMany(CAMPAIGN_TABLE, { business_id: businessId }, { perPage: 1_000_000 })
-        .rows as unknown as CampaignDbRow[]
-    ).map(rowToLifecycle);
+    const rows = store.selectMany(CAMPAIGN_TABLE, { business_id: businessId }, { perPage: 1_000_000 })
+      .rows as unknown as CampaignDbRow[];
+    return { ok: true, lifecycles: rows.map(rowToLifecycle) };
   }
   try {
     const res = await db.query<CampaignDbRow>(
@@ -248,11 +250,17 @@ export async function loadLifecyclesForBusiness(businessId: string): Promise<Cam
          ORDER BY launched_at DESC LIMIT 500`,
       [businessId],
     );
-    return res.rows.map(rowToLifecycle);
+    return { ok: true, lifecycles: res.rows.map(rowToLifecycle) };
   } catch (e) {
     captureError(e, { source: "campaign-persist.loadLifecyclesForBusiness" });
-    return [];
+    return { ok: false };
   }
+}
+
+/** loadLifecyclesForBusinessChecked, with a failed read answered as no campaigns. */
+export async function loadLifecyclesForBusiness(businessId: string): Promise<CampaignLifecycle[]> {
+  const read = await loadLifecyclesForBusinessChecked(businessId);
+  return read.ok ? read.lifecycles : [];
 }
 
 // ─── Cold-start hydration into the campaignManager ───────────────────────────
@@ -263,7 +271,7 @@ export async function loadLifecyclesForBusiness(businessId: string): Promise<Cam
  * read the manager before its register() loop has run — the read-after-mark race
  * a boolean guard would allow. Mirrors the perk-wallet/programs `_hydrationPromise`.
  */
-const businessLoads = new Map<string, Promise<void>>();
+const businessLoads = new Map<string, Promise<boolean>>();
 
 /**
  * Ensure a single campaign is in the manager, loading + registering it from the
@@ -291,19 +299,31 @@ export async function ensureCampaignLoadedChecked(campaignId: string): Promise<C
  * once per business per process; registers only ids the manager doesn't already
  * hold so a fresher in-memory write is never clobbered. Concurrent callers share
  * the in-flight promise, so the manager is fully populated before any of them read.
+ *
+ * Resolves true once the business's campaigns are in the manager, false when
+ * the read failed. A failed load is not kept: the next call reads again. A
+ * caller that lists, counts or checks the business's campaigns answers
+ * "retry" on false (serviceUnavailable in src/app/api/v1/_shared.ts), since
+ * the manager then holds only what this instance made or read itself.
  */
-export function ensureBusinessCampaignsLoaded(businessId: string): Promise<void> {
+export function ensureBusinessCampaignsLoaded(businessId: string): Promise<boolean> {
   const existing = businessLoads.get(businessId);
   if (existing) return existing;
   const p = (async () => {
     try {
-      const rows = await loadLifecyclesForBusiness(businessId);
-      for (const lc of rows) {
+      const read = await loadLifecyclesForBusinessChecked(businessId);
+      if (!read.ok) {
+        businessLoads.delete(businessId); // read again on the next request
+        return false;
+      }
+      for (const lc of read.lifecycles) {
         if (!campaignManager.getState(lc.id)) campaignManager.register(lc);
       }
+      return true;
     } catch (e) {
       businessLoads.delete(businessId); // allow a retry on the next request
       captureError(e, { source: "campaign-persist.ensureBusinessCampaignsLoaded" });
+      return false;
     }
   })();
   businessLoads.set(businessId, p);

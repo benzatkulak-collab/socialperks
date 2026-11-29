@@ -9,7 +9,7 @@
  * `./submissions/persist.ts` when DATABASE_URL is set.
  */
 
-import { persistSubmission, loadAllSubmissionRows, clearSubmissionStore } from "@/lib/submissions/persist";
+import { persistSubmission, loadAllSubmissionRowsChecked, clearSubmissionStore } from "@/lib/submissions/persist";
 import { captureError } from "@/lib/monitoring";
 
 import type {
@@ -656,20 +656,27 @@ export function toApiSubmission(submission: Submission): CampaignSubmission {
 // though the rows survive in `campaign_submissions_v2`. Warm the cache from the
 // durable store once per process. Best-effort; reads stay synchronous.
 
-let _hydrationPromise: Promise<void> | null = null;
+let _hydrationPromise: Promise<boolean> | null = null;
 
 /**
  * Load all persisted submissions into the in-memory cache + indexes. Runs once
- * per process (cached promise). On error: capture, clear the cached promise so a
- * later call retries, and never throw. Route read-handlers `await` this before
- * reading the cache.
+ * per process (cached promise). Resolves true once the cache holds them, false
+ * when the read failed. On a failure: capture, clear the cached promise so a
+ * later call reads again, and never throw. Route read-handlers `await` this
+ * before reading the cache; on false the cache holds only what this instance
+ * made or read itself, so a route that lists them, or that would answer "not
+ * found" or "no duplicate", answers "retry" instead.
  */
-export function hydrateSubmissions(): Promise<void> {
+export function hydrateSubmissions(): Promise<boolean> {
   if (_hydrationPromise) return _hydrationPromise;
   _hydrationPromise = (async () => {
     try {
-      const rows = await loadAllSubmissionRows();
-      for (const r of rows) {
+      const read = await loadAllSubmissionRowsChecked();
+      if (!read.ok) {
+        _hydrationPromise = null; // read again on the next call
+        return false;
+      }
+      for (const r of read.rows) {
         // Don't clobber a fresher entry a concurrent write added after hydration began.
         if (submissions.has(r.id)) continue;
         const sub: Submission = {
@@ -681,9 +688,11 @@ export function hydrateSubmissions(): Promise<void> {
         addToIndex(userSubmissions, sub.userId, sub.id);
         addToIndex(campaignSubmissions, sub.campaignId, sub.id);
       }
+      return true;
     } catch (e) {
       captureError(e, { source: "submissions.hydrate" });
       _hydrationPromise = null;
+      return false;
     }
   })();
   return _hydrationPromise;

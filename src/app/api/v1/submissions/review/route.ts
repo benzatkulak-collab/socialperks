@@ -12,6 +12,7 @@ import {
   requireCsrf,
   parseBody,
   withTiming,
+  serviceUnavailable,
   type AuthUser,
 } from "../../_shared";
 import { withTenant, checkResourceAccess } from "../../_tenant";
@@ -20,7 +21,7 @@ import { audit } from "@/lib/audit-log";
 import { reviewSubmission, calculatePerkValue, getSubmissionById, hydrateSubmissions } from "@/lib/submissions";
 import { awardPerk, persistPerk } from "@/lib/perk-wallet";
 import { campaignManager } from "@/lib/campaign-state-machine";
-import { ensureCampaignLoaded, persistLifecycle } from "@/lib/campaign-state-machine/persist";
+import { ensureCampaignLoadedChecked, persistLifecycle } from "@/lib/campaign-state-machine/persist";
 import { validateId, validateString, validateEnum } from "@/lib/security/validate";
 import { emailProvider, submissionApprovedEmail, submissionRejectedEmail } from "@/lib/email";
 import { perkLinkUrl } from "@/lib/security/perk-link";
@@ -116,14 +117,20 @@ export const POST = withTiming(async (req: NextRequest) => {
   // themselves perks.
   // Look up the submission, derive its campaignId server-side, then check
   // that the campaign's owning business matches the caller's tenant.
-  // Cold-start: rehydrate so a pre-deploy submission isn't a phantom 404.
-  await hydrateSubmissions();
+  // Cold-start: rehydrate so a pre-deploy submission isn't a phantom 404. A
+  // submission this instance does not hold, when that read failed, may well
+  // exist: retry, not 404.
+  const hydrated = await hydrateSubmissions();
   const existingSubmission = getSubmissionById(sv.data);
   if (!existingSubmission) {
+    if (!hydrated) return serviceUnavailable("Submissions cannot be read right now. Retry shortly.");
     return err("NOT_FOUND", "Submission not found", 404);
   }
   // Cold-start: load the campaign from durable storage if the manager was wiped.
-  const campaignLifecycle = await ensureCampaignLoaded(existingSubmission.campaignId);
+  // A read that failed is not "no such campaign": retry.
+  const campaignRead = await ensureCampaignLoadedChecked(existingSubmission.campaignId);
+  if (!campaignRead.ok) return serviceUnavailable("The campaign cannot be read right now. Retry shortly.");
+  const campaignLifecycle = campaignRead.lifecycle;
   if (!campaignLifecycle) {
     return err("NOT_FOUND", "Campaign for this submission not found", 404);
   }
