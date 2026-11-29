@@ -26,7 +26,7 @@ import type { ProofType, SubmissionStatus } from "@/lib/types";
 import { validateId, validateString, validateEnum } from "@/lib/security/validate";
 import { checkProofUrl } from "@/lib/verification/url-checker";
 import { findAction } from "@/lib/platforms";
-import { campaignManager } from "@/lib/campaign-state-machine";
+import { campaignManager, type CampaignLifecycle } from "@/lib/campaign-state-machine";
 import {
   ensureCampaignLoadedChecked,
   ensureBusinessCampaignsLoaded,
@@ -222,6 +222,12 @@ export const POST = withTiming(async (req: NextRequest) => {
     const filing = await forCustomer(user, cv.data, av.data, body.customerEmail, requestMetadata);
     if (filing instanceof NextResponse) return filing;
     submitter = filing;
+  } else {
+    // A signed-in account files as itself, on any business's campaign, which
+    // must exist, be active and offer the action, as on the public form
+    // (Ben, 2026-11-29).
+    const refused = await refusedForSignedIn(cv.data, av.data);
+    if (refused) return refused;
   }
 
   // Cold-start: load the stored submissions first, so the one-per-action
@@ -339,6 +345,29 @@ async function forCustomer(
   if (!campaign || !user.businessId || campaign.businessId !== user.businessId) {
     return err("TENANT_ACCESS_DENIED", "Cannot file submissions for another business's campaign", 403);
   }
+  const refused = refusedByCampaign(campaign, actionId);
+  if (refused) return refused;
+
+  return { userId: customer.userId, metadata: { ...metadata, email: customer.email, filedBy: user.id } };
+}
+
+// ─── A signed-in account's submission ───────────────────────────────────────
+
+/**
+ * Why a signed-in account's proof is refused, or null to file it. The
+ * campaign may be any business's, but it must exist (404 otherwise, as on the
+ * public form), be active and offer the action. A campaign that could not be
+ * read gets 503 with Retry-After.
+ */
+async function refusedForSignedIn(campaignId: string, actionId: string): Promise<NextResponse | null> {
+  const read = await ensureCampaignLoadedChecked(campaignId);
+  if (!read.ok) return serviceUnavailable("The campaign cannot be read right now. Retry shortly.");
+  if (!read.lifecycle) return err("CAMPAIGN_NOT_FOUND", "Campaign not found", 404);
+  return refusedByCampaign(read.lifecycle, actionId);
+}
+
+/** The campaign's own checks, for every caller: it is active and offers the action. */
+function refusedByCampaign(campaign: CampaignLifecycle, actionId: string): NextResponse | null {
   if (campaign.state !== "active") {
     return err(
       "CAMPAIGN_NOT_ACTIVE",
@@ -350,8 +379,7 @@ async function forCustomer(
   if (Array.isArray(allowed) && allowed.length > 0 && !allowed.includes(actionId)) {
     return err("ACTION_NOT_ALLOWED", "Action is not part of this campaign", 400);
   }
-
-  return { userId: customer.userId, metadata: { ...metadata, email: customer.email, filedBy: user.id } };
+  return null;
 }
 
 // ─── First-submission notifier ──────────────────────────────────────────────

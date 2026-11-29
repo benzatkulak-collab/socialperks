@@ -299,3 +299,11 @@ describe("POST /api/v1/submissions when the stored submissions cannot be read", 
     expect((await submitWithKey()).status).toBe(201);
   });
 });
+
+describe("POST /api/v1/submissions when the campaign cannot be read", () => {
+  // A signed-in proof is checked against its campaign, as a key's and the public form's are.
+  it("answers 503 to a signed-in account, not 404 and not 201", async () => {
+    reads.campaign = fails;
+    await expectRetryLater(await submitSignedIn());
+  });
+});

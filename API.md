@@ -222,7 +222,7 @@ Required: `businessId`, `name`, `actions`, `discountValue`, `discountType` (pct/
 Required: `campaignId`, `actionId`, `proofUrl`, `proofType` (screenshot/url/video/api_verified). Any `userId` in the body is ignored.
 
 Whose submission it is:
-- **A signed-in account** submits its own proof. `customerEmail` is ignored.
+- **A signed-in account** submits its own proof, on any business's campaign. The campaign must exist, be active and accept the action. `customerEmail` is ignored. Errors: `404 CAMPAIGN_NOT_FOUND`, `409 CAMPAIGN_NOT_ACTIVE`, `400 ACTION_NOT_ALLOWED`.
 - **An API key** submits a customer's proof, and `customerEmail` is required. The submission and its perk belong to that customer, under the same customer id the public campaign page (`/c`) gives that address. When the business approves, the approval email with the link to the perk goes to that address, never to an address in `metadata`. The campaign must be an active campaign of the key's business, and the action one it accepts. Errors: `400 CUSTOMER_EMAIL_REQUIRED`, `400 INVALID_CUSTOMER_EMAIL`, `403 TENANT_ACCESS_DENIED` (another business's campaign, or none), `409 CAMPAIGN_NOT_ACTIVE`, `400 ACTION_NOT_ALLOWED`.
 
 **Response (201):** Submission object with optional `fraudScore`, `compliance`, and `aiReview` fields.
@@ -923,6 +923,7 @@ Returns 404 in production. Returns demo businesses, influencers, and stats in de
 | CUSTOMER_EMAIL_REQUIRED | 400 | An API key's submission names no customer |
 | INVALID_CUSTOMER_EMAIL | 400 | `customerEmail` is not an email address |
 | TENANT_ACCESS_DENIED | 403 | The resource belongs to another business |
+| CAMPAIGN_NOT_FOUND | 404 | No such campaign |
 | CAMPAIGN_NOT_ACTIVE | 409 | The campaign is not accepting submissions |
 | ACTION_NOT_ALLOWED | 400 | The campaign does not accept this action |
 | ALREADY_REVIEWED | 409 | Submission already reviewed |

@@ -33,6 +33,17 @@ interface SubmissionEntry {
   perkValue?: number;
 }
 
+/** The server's reason for not filing a proof, from its error answer. */
+async function refusalOf(res: Response): Promise<string> {
+  try {
+    const body = (await res.json()) as { error?: { message?: unknown } };
+    if (typeof body.error?.message === "string" && body.error.message) return body.error.message;
+  } catch {
+    // Not JSON: fall through to the status.
+  }
+  return `The server did not accept it (HTTP ${res.status}).`;
+}
+
 // ═══════════════ Influencer Portal ═══════════════
 
 export interface InfluencerPortalProps {
@@ -66,6 +77,8 @@ export function InfluencerPortal({
 
   const [showSubmitModal, setShowSubmitModal] = useState<MarketplaceCampaign | null>(null);
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
+  // Why the last proof was not submitted (a refusal, or no answer), until the next try.
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   // Dispute flow state
   const [disputeId, setDisputeId] = useState<string | null>(null);
@@ -224,11 +237,15 @@ export function InfluencerPortal({
       perkValue: campaign.perkValue,
     };
 
-    // POST to backend
+    // POST to backend. "Submitted!" only when the server filed the proof: it
+    // refuses one for a campaign that does not exist, is not active, or does
+    // not offer the action, and then the influencer sees why.
+    setSubmitError(null);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
+    let notSubmitted: string | null = null;
     try {
-      await apiFetch("/api/v1/submissions", {
+      const res = await apiFetch("/api/v1/submissions", {
         method: "POST",
         signal: controller.signal,
         body: JSON.stringify({
@@ -240,42 +257,35 @@ export function InfluencerPortal({
           metadata: { notes, businessId: campaign.businessId, platformId: campaign.platform.toLowerCase() },
         }),
       });
-      // Optimistically add and then sync with server
-      addOptimistic({
-        id: entry.id,
-        campaignId: entry.campaignId,
-        campaignName: entry.campaignName,
-        businessName: entry.businessName,
-        proofUrl: entry.proofUrl,
-        proofType: entry.proofType,
-        notes: entry.notes,
-        status: entry.status,
-        submittedAt: entry.submittedAt,
-        perkValue: entry.perkValue,
-      });
-      refreshSubmissions();
+      if (!res.ok) notSubmitted = await refusalOf(res);
     } catch {
-      if (controller.signal.aborted) {
-        setSubmitSuccess(null);
-      }
-      // Add optimistically even on error/timeout so user's work isn't lost
-      addOptimistic({
-        id: entry.id,
-        campaignId: entry.campaignId,
-        campaignName: entry.campaignName,
-        businessName: entry.businessName,
-        proofUrl: entry.proofUrl,
-        proofType: entry.proofType,
-        notes: entry.notes,
-        status: entry.status,
-        submittedAt: entry.submittedAt,
-        perkValue: entry.perkValue,
-      });
+      notSubmitted = controller.signal.aborted
+        ? "Your proof could not be sent in time. Check My Submissions before you try again."
+        : "Your proof could not be sent. Check your connection and try again.";
     } finally {
       clearTimeout(timeout);
     }
-    setAppliedCampaigns((prev) => new Set(prev).add(campaign.id));
     setShowSubmitModal(null);
+    if (notSubmitted) {
+      setSubmitSuccess(null);
+      setSubmitError(notSubmitted);
+      return;
+    }
+    // Show it at once, then sync with the server.
+    addOptimistic({
+      id: entry.id,
+      campaignId: entry.campaignId,
+      campaignName: entry.campaignName,
+      businessName: entry.businessName,
+      proofUrl: entry.proofUrl,
+      proofType: entry.proofType,
+      notes: entry.notes,
+      status: entry.status,
+      submittedAt: entry.submittedAt,
+      perkValue: entry.perkValue,
+    });
+    refreshSubmissions();
+    setAppliedCampaigns((prev) => new Set(prev).add(campaign.id));
     setSubmitSuccess(campaign.campaignName);
     if (submitSuccessTimer.current) clearTimeout(submitSuccessTimer.current);
     submitSuccessTimer.current = setTimeout(() => setSubmitSuccess(null), 3000);
@@ -370,6 +380,18 @@ export function InfluencerPortal({
           <Tabs tabs={portalTabs} activeTab={page} onChange={setPage} />
         </div>
       </nav>
+
+      {/* Not submitted: the server's reason, or no answer */}
+      {submitError && (
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pt-4">
+          <div className="flex items-start justify-between gap-3 bg-brand-red/10 border border-brand-red/30 rounded-xl px-4 py-3 text-sm text-brand-red font-medium" role="alert">
+            <span>Not submitted. {submitError}</span>
+            <button type="button" onClick={() => setSubmitError(null)} className="shrink-0 underline" aria-label="Dismiss">
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Success toast */}
       {submitSuccess && (
