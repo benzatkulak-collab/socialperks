@@ -19,7 +19,7 @@ All authenticated endpoints accept one of:
 - **JWT cookie**: `sp-access-token` httpOnly cookie (set automatically on login)
 - **API key**: `x-api-key: sp_live_...`, or `Authorization: Bearer sp_live_...` (for programmatic access)
 
-A request whose API key cannot be checked yet (the server is still loading its keys, or cannot reach its database) gets `503 SERVICE_UNAVAILABLE` with `Retry-After`. Retry after that many seconds: the key was not rejected.
+A request whose API key cannot be checked yet (the server could not reach its database in time) gets `503 SERVICE_UNAVAILABLE` with `Retry-After`. Retry after that many seconds: the key was not rejected.
 
 Rate limit tiers:
 | Tier | Requests | Window | Used by |
@@ -928,7 +928,7 @@ Returns 404 in production. Returns demo businesses, influencers, and stats in de
 | ALREADY_REVIEWED | 409 | Submission already reviewed |
 | INVALID_STATE_TRANSITION | 409 | Trade/campaign state transition not allowed |
 | RATE_LIMIT_EXCEEDED | 429 | Too many requests |
-| SERVICE_UNAVAILABLE | 503 | The request's API key cannot be checked yet. Retry after `Retry-After` seconds; the key was not rejected |
+| SERVICE_UNAVAILABLE | 503 | The request's API key cannot be checked yet (it was not rejected), or a key could not be saved or revoked (nothing changed). Retry after `Retry-After` seconds |
 | LEGAL_COMPLIANCE_VIOLATION | 400 | Campaign contains non-incentivizable actions |
 
 ---
