@@ -470,8 +470,8 @@ const TOOLS: Tool[] = [
         },
         reason: {
           type: "string",
-          description: "Optional. Saved with the decision and shown to the customer in the rejection email. Up to 500 chars.",
-          maxLength: 500,
+          description: "Optional. Saved with the decision and shown to the customer in the rejection email. Up to 1,000 characters.",
+          maxLength: 1000,
         },
       },
     },
