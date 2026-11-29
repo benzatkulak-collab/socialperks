@@ -488,7 +488,10 @@ export function BusinessPortal({ biz, data, save, onLogout }: BusinessPortalProp
   const handleEditSave = useCallback(() => {
     setEditingCampaign(null);
     showToast("Campaign updated successfully.");
-  }, [showToast]);
+    // The next edit opens on this list's entry, so it must show what was
+    // just saved: a stale limit would be sent back on the next save.
+    void reloadCampaigns();
+  }, [showToast, reloadCampaigns]);
 
   const handleEditClose = useCallback(() => {
     setEditingCampaign(null);

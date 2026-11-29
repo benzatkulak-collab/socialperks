@@ -79,13 +79,17 @@ export function CampaignEditModal({
     try {
       const payload: Record<string, unknown> = {
         campaignId: campaign.id,
-        name: name.trim(),
         discountValue: dv,
         discountType,
       };
-      // No route sends a campaign's saved description or guidelines, so they
-      // open empty here. Send each only when the owner changed it: the server
-      // keeps a field that a save leaves out.
+      // These three can open with values that are not the saved ones: the
+      // portal shows a placeholder name for a campaign with none, and no route
+      // sends a campaign's description or guidelines, so they open empty.
+      // Send each only when the owner changed it: the server keeps a field
+      // that a save leaves out.
+      if (name.trim() !== campaign.name.trim()) {
+        payload.name = name.trim();
+      }
       if (description.trim() !== (campaign.description ?? "").trim()) {
         payload.description = description.trim();
       }
@@ -135,6 +139,7 @@ export function CampaignEditModal({
     }
   }, [
     campaign.id,
+    campaign.name,
     campaign.description,
     campaign.guidelines,
     name,

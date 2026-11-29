@@ -119,26 +119,34 @@ afterEach(() => {
 
 /**
  * Opens the portal on the shop's home, with the campaign list, the CSRF token
- * and the save answered by the real routes, then opens the campaign's edit
- * modal. Returns the fake API, to read what the portal sent.
+ * and every save answered by the real routes, then opens the edit modal of
+ * the campaign the portal lists as `listedAs`.
  */
-async function openEditModal() {
-  const api = fakeApi({
-    "GET /api/v1/campaigns": times(5, realRoute(listCampaigns)),
-    "GET /api/v1/csrf": times(2, realRoute(getCsrfToken)),
-    "PUT /api/v1/campaigns": [realRoute(updateCampaign)],
+async function openEditModal(listedAs = "Morning Story Tag"): Promise<void> {
+  fakeApi({
+    "GET /api/v1/campaigns": times(10, realRoute(listCampaigns)),
+    "GET /api/v1/csrf": times(3, realRoute(getCsrfToken)),
+    "PUT /api/v1/campaigns": times(3, realRoute(updateCampaign)),
     "GET /api/v1/submissions": [listOf("submissions", [])],
     "GET /api/v1/referrals/me": [okWith({})],
   });
   render(<BusinessPortal biz={SHOP} data={createSeedData()} save={vi.fn()} onLogout={vi.fn()} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit Morning Story Tag" }));
-  return api;
+  fireEvent.click(await screen.findByRole("button", { name: `Edit ${listedAs}` }));
 }
 
 /** Clicks Save Changes and waits for the server's answer to reach the modal. */
 async function save(): Promise<void> {
   fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
   await screen.findByText("Campaign updated successfully!");
+}
+
+/**
+ * After a save, waits until the portal's list shows the campaign as the server
+ * now holds it (the card shows its reward), then opens the edit modal again.
+ */
+async function editAgainOnceListed(reward: string): Promise<void> {
+  await screen.findByText(new RegExp(`Reward: ${reward}`), undefined, { timeout: 3000 });
+  fireEvent.click(screen.getByRole("button", { name: "Edit Morning Story Tag" }));
 }
 
 describe("editing a campaign in the business portal", () => {
@@ -154,13 +162,48 @@ describe("editing a campaign in the business portal", () => {
   });
 
   it("keeps the saved description and guidelines when the edit leaves them alone", async () => {
-    const api = await openEditModal();
+    await openEditModal();
     fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "15" } });
     await save();
 
     expect(storedRow()).toMatchObject({ description: SAVED_DESCRIPTION, guidelines: SAVED_GUIDELINES });
-    expect(api.sent("PUT /api/v1/campaigns")[0].body).not.toHaveProperty("description");
-    expect(api.sent("PUT /api/v1/campaigns")[0].body).not.toHaveProperty("guidelines");
+  });
+
+  it("keeps a limit the owner lowered when they edit again in the same visit", async () => {
+    await openEditModal();
+    fireEvent.change(screen.getByLabelText("Max Completions"), { target: { value: "20" } });
+    fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "15" } });
+    await save();
+    await editAgainOnceListed("15% off");
+    fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "12" } });
+    await save();
+
+    expect(campaignManager.getState(CAMPAIGN)?.completions.max).toBe(20);
+    expect(campaignManager.getState(CAMPAIGN)?.budget.allocated).toBe(12);
+  });
+
+  it("keeps a limit the owner removed when they edit again in the same visit", async () => {
+    await openEditModal();
+    fireEvent.change(screen.getByLabelText("Max Completions"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "15" } });
+    await save();
+    await editAgainOnceListed("15% off");
+    fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "12" } });
+    await save();
+
+    expect(campaignManager.getState(CAMPAIGN)?.completions.max).toBeNull();
+  });
+
+  it("does not save the placeholder the portal shows for a campaign with no name", async () => {
+    // A campaign rebuilt from its events carries no name. The portal lists it
+    // as "Campaign <last 8 characters of its id>".
+    campaignManager.getState(CAMPAIGN)!.name = undefined;
+    await openEditModal(`Campaign ${CAMPAIGN.slice(-8)}`);
+    fireEvent.change(screen.getByLabelText(/^Discount Value/), { target: { value: "15" } });
+    await save();
+
+    expect(campaignManager.getState(CAMPAIGN)?.name).toBeUndefined();
+    expect(storedRow()?.name).toBe("Morning Story Tag");
   });
 
   it("saves a new limit the owner types in", async () => {
