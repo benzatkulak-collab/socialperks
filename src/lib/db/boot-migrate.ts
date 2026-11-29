@@ -64,15 +64,19 @@ export async function runBootMigrations(): Promise<void> {
   try {
     const { runMigrations } = await import("./migrate");
     const result = await runMigrations();
+    // runMigrations catches its own errors and returns them in result.error,
+    // so say what it was: without it, a failure is a name and nothing else.
+    const why = result.success ? "" : ` error=${result.error ?? "unknown"}`;
     console.warn(
       `[startup] Schema migrations ${result.success ? "ok" : "FAILED"} — ` +
         `migration=${result.migrationName} tablesCreated=${result.tablesCreated.length} ` +
-        `indexes=${result.indexesCreated} durationMs=${result.durationMs}`,
+        `indexes=${result.indexesCreated} durationMs=${result.durationMs}${why}`,
     );
     if (!result.success) {
-      captureError(new Error(`Boot migration reported failure: ${result.migrationName}`), {
-        source: "boot-migrate.runBootMigrations",
-      });
+      captureError(
+        new Error(`Boot migration reported failure: ${result.migrationName}: ${result.error ?? "unknown error"}`),
+        { source: "boot-migrate.runBootMigrations" },
+      );
     }
   } catch (e) {
     // Never let a migration error crash boot — log + alert and continue.
