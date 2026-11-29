@@ -314,12 +314,29 @@ describe("POST /api/v1/billing when the subscriptions cannot be read", () => {
   });
 
   it("does not read the subscriptions again before Retry-After has passed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] }); // both calls inside the 5 s, however slow the run
     reads.subscriptions = fails;
     await billing({ action: "get_subscription" });
     reads.subscriptions = () => [proSubscriptionRow()];
 
     await expectRetryLater(await billing({ action: "get_subscription" }));
     expect(subscriptionReads()).toBe(1);
+  });
+
+  it("reads the subscriptions again after a read that threw at once, rather than keeping that failure", async () => {
+    // A database client can throw before it returns a promise. That failure
+    // must be dropped like any other, not kept for the life of the instance.
+    dbQuery.mockImplementation((sql: string) => {
+      if (/from business_subscriptions/i.test(sql)) throw new Error("connection is closed");
+      return fakeQuery(sql);
+    });
+    await expectRetryLater(await billing({ action: "get_subscription" }));
+
+    dbQuery.mockImplementation(fakeQuery);
+    afterRetryAfter();
+    const res = await billing({ action: "get_subscription" });
+    expect(res.status).toBe(200);
+    expect((await res.json()).data.plan).toBe("professional");
   });
 
   it("reads the subscriptions again once Retry-After has passed", async () => {

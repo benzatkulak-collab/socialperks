@@ -245,8 +245,9 @@ export const POST = withTiming(async (req: NextRequest) => {
 
     // The portal opens for the business's stored Stripe customer, which a new
     // instance knows only once the subscriptions are read. Without this a cold
-    // instance made up a customer id and Stripe refused it. If the read
-    // failed: retry.
+    // instance made up a customer id for a paying business and Stripe refused
+    // it. If the read failed: retry. (A business with no live subscription,
+    // none or only a canceled one, still gets a made-up id: a known gap.)
     if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
     const customerId = getOrCreateCustomerId(businessId);
 

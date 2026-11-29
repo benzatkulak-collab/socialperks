@@ -325,7 +325,10 @@ export function hydrateSubscriptions(): Promise<boolean> {
   if (!usingDb) return Promise.resolve(true);
   if (_hydrationPromise) return _hydrationPromise;
   if (Date.now() - _hydrationFailedAt < SUBSCRIPTIONS_RETRY_AFTER_MS) return Promise.resolve(false);
-  _hydrationPromise = (async () => {
+  // Start the read on the next microtask, so _hydrationPromise is set before
+  // any of it runs: a query that throws at once is then dropped like any
+  // other failure, not kept for the life of the instance.
+  _hydrationPromise = Promise.resolve().then(async () => {
     try {
       const result = await db.query<SubscriptionRow>(
         `SELECT stripe_subscription_id, business_id, stripe_customer_id, plan,
@@ -346,7 +349,7 @@ export function hydrateSubscriptions(): Promise<boolean> {
       _hydrationFailedAt = Date.now();
       return false;
     }
-  })();
+  });
   return _hydrationPromise;
 }
 
