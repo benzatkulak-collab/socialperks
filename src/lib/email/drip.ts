@@ -288,6 +288,7 @@ export function hasSent(userId: string, stepIndex: number): boolean {
 export function resetSentState(): void {
   sentState.clear();
   _dripHydrated = false;
+  _dripHydrationFailedAt = Number.NEGATIVE_INFINITY;
 }
 
 // -- Durable sent-state (write-through to `drip_sends`) -----------------------
@@ -301,9 +302,23 @@ export function resetSentState(): void {
 
 let _dripHydrated = false;
 
-/** Load all recorded sends from Postgres into the in-memory Map (cold start). */
-export async function hydrateDripState(): Promise<void> {
-  if (!usingDb || _dripHydrated) return;
+/**
+ * After the recorded sends could not be read, how long before they are read
+ * again. Meanwhile hydrateDripState resolves false at once, and the drip
+ * answers with Retry-After for the same time.
+ */
+export const DRIP_STATE_RETRY_AFTER_MS = 5_000;
+let _dripHydrationFailedAt = Number.NEGATIVE_INFINITY;
+
+/**
+ * Load all recorded sends from Postgres into the in-memory Map (cold start).
+ * Resolves true once the Map holds them, false when the read failed. A failed
+ * read is not kept (the next call after DRIP_STATE_RETRY_AFTER_MS reads
+ * again). On false every step looks unsent, so the drip sends nothing.
+ */
+export async function hydrateDripState(): Promise<boolean> {
+  if (!usingDb || _dripHydrated) return true;
+  if (Date.now() - _dripHydrationFailedAt < DRIP_STATE_RETRY_AFTER_MS) return false;
   try {
     const res = await db.query<{ user_id: string; step_index: number }>(
       `SELECT user_id, step_index FROM drip_sends`,
@@ -314,8 +329,11 @@ export async function hydrateDripState(): Promise<void> {
       sentState.get(key)!.add(Number(row.step_index));
     }
     _dripHydrated = true;
+    return true;
   } catch (e) {
     captureError(e, { source: "email.drip.hydrate" });
+    _dripHydrationFailedAt = Date.now();
+    return false;
   }
 }
 
