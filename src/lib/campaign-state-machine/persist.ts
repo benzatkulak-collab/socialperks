@@ -199,12 +199,15 @@ export async function persistLifecycle(
   }
 }
 
+/** A campaign read that tells "no such campaign" (null) apart from a read that failed. */
+export type CampaignRead = { ok: true; lifecycle: CampaignLifecycle | null } | { ok: false };
+
 /** Load one campaign lifecycle (incl. actions + real budget.spent) by id. */
-export async function loadLifecycle(campaignId: string): Promise<CampaignLifecycle | null> {
+export async function loadLifecycleChecked(campaignId: string): Promise<CampaignRead> {
   const store = getInMemoryStore();
   if (store) {
     const r = store.selectById(CAMPAIGN_TABLE, campaignId) as unknown as CampaignDbRow | null;
-    return r ? rowToLifecycle(r) : null;
+    return { ok: true, lifecycle: r ? rowToLifecycle(r) : null };
   }
   try {
     const res = await db.query<CampaignDbRow>(
@@ -214,11 +217,17 @@ export async function loadLifecycle(campaignId: string): Promise<CampaignLifecyc
          FROM launched_campaign_state WHERE id = $1 LIMIT 1`,
       [campaignId],
     );
-    return res.rows[0] ? rowToLifecycle(res.rows[0]) : null;
+    return { ok: true, lifecycle: res.rows[0] ? rowToLifecycle(res.rows[0]) : null };
   } catch (e) {
     captureError(e, { source: "campaign-persist.loadLifecycle" });
-    return null;
+    return { ok: false };
   }
+}
+
+/** loadLifecycleChecked, with a failed read answered as null (no such campaign). */
+export async function loadLifecycle(campaignId: string): Promise<CampaignLifecycle | null> {
+  const read = await loadLifecycleChecked(campaignId);
+  return read.ok ? read.lifecycle : null;
 }
 
 /** Load all of a business's campaigns as full lifecycles (for cold-start hydration). */
@@ -262,11 +271,19 @@ const businessLoads = new Map<string, Promise<void>>();
  * loaded), or null if it doesn't exist anywhere.
  */
 export async function ensureCampaignLoaded(campaignId: string): Promise<CampaignLifecycle | null> {
+  const read = await ensureCampaignLoadedChecked(campaignId);
+  return read.ok ? read.lifecycle : null;
+}
+
+/** ensureCampaignLoaded, telling a failed read apart from no such campaign. */
+export async function ensureCampaignLoadedChecked(campaignId: string): Promise<CampaignRead> {
   const inMem = campaignManager.getState(campaignId);
-  if (inMem) return inMem;
-  const loaded = await loadLifecycle(campaignId);
-  if (loaded && !campaignManager.getState(loaded.id)) campaignManager.register(loaded);
-  return loaded;
+  if (inMem) return { ok: true, lifecycle: inMem };
+  const read = await loadLifecycleChecked(campaignId);
+  if (read.ok && read.lifecycle && !campaignManager.getState(read.lifecycle.id)) {
+    campaignManager.register(read.lifecycle);
+  }
+  return read;
 }
 
 /**

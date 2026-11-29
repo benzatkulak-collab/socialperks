@@ -126,7 +126,8 @@ function buildSpec() {
           type: "apiKey",
           in: "header",
           name: "x-api-key",
-          description: "API key (sp_live_... or sp_test_...). Recommended for agents.",
+          description:
+            "API key (sp_live_... or sp_test_...). Recommended for agents. A request whose key cannot be checked yet gets 503 SERVICE_UNAVAILABLE with Retry-After: retry after that many seconds; the key was not rejected.",
         },
         BearerAuth: {
           type: "http",
@@ -432,7 +433,33 @@ function buildSpec() {
         post: {
           tags: ["Submissions"],
           summary: "Submit proof of completed action",
+          description:
+            "A signed-in account submits its own proof. An API key submits a customer's proof and must name the customer in customerEmail: the submission and its perk are that customer's (the same customer id the public campaign page gives that address), and the approval email with the link to the perk goes to that address. With an API key the campaign must be an active campaign of the key's business, and the action one it accepts.",
           security: [{ BearerAuth: [] }, { ApiKey: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["campaignId", "actionId", "proofUrl", "proofType"],
+                  properties: {
+                    campaignId: { type: "string" },
+                    actionId: { type: "string" },
+                    proofUrl: { type: "string", maxLength: 2048 },
+                    proofType: { type: "string", enum: ["screenshot", "url", "video", "api_verified"] },
+                    customerEmail: {
+                      type: "string",
+                      format: "email",
+                      maxLength: 320,
+                      description: "Required with an API key: the customer who completed the action. Ignored for a signed-in account.",
+                    },
+                    metadata: { type: "object", additionalProperties: true },
+                  },
+                },
+              },
+            },
+          },
           responses: { "201": { description: "Submission accepted" } },
         },
       },

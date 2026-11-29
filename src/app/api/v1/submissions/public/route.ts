@@ -19,7 +19,6 @@
  */
 
 import type { NextRequest } from "next/server";
-import { createHash } from "crypto";
 import {
   ok,
   err,
@@ -28,7 +27,8 @@ import {
   withTiming,
 } from "../../_shared";
 import { validateId, validateString, validateEnum } from "@/lib/security/validate";
-import { createSubmission } from "@/lib/submissions";
+import { createSubmission, hydrateSubmissions } from "@/lib/submissions";
+import { customerByEmail } from "@/lib/submissions/customer";
 import type { ProofType } from "@/lib/types";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { loadLifecycle } from "@/lib/campaign-state-machine/persist";
@@ -111,11 +111,8 @@ export const POST = withTiming(async (req: NextRequest) => {
   }
 
   // 7. Validate email — required so we can derive a stable userId
-  const ev = validateString(body.email, "email", { min: 3, max: 320 });
-  if (!ev.success) return err("INVALID_EMAIL", ev.error, 400);
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ev.data)) {
-    return err("INVALID_EMAIL", "Email is not a valid address", 400);
-  }
+  const customer = customerByEmail(body.email);
+  if (!customer.ok) return err("INVALID_EMAIL", customer.message, 400);
 
   // 8. Validate proofUrl + proofType
   const pv = validateString(body.proofUrl, "proofUrl", { min: 1, max: 2048 });
@@ -123,20 +120,22 @@ export const POST = withTiming(async (req: NextRequest) => {
   const pt = validateEnum(body.proofType, "proofType", ["screenshot", "url", "video", "api_verified"] as const);
   if (!pt.success) return err("INVALID_PROOF_TYPE", pt.error, 400);
 
-  // 9. Derive a stable customer userId from the email. Hashed so the raw
-  //    email isn't stored as the primary key; deterministic so repeat
-  //    submissions from the same email roll up.
-  const emailNorm = ev.data.trim().toLowerCase();
-  const customerUserId = `cust_${createHash("sha256").update(emailNorm).digest("hex").slice(0, 24)}`;
-
-  // 10. Create the submission via the engine.
+  // 9. Create the submission via the engine, under the customer's stable id:
+  //    derived from the email (customerByEmail), so repeat submissions from
+  //    the same email roll up, including ones an API key files for them.
+  //    Cold-start: load the stored submissions first, so the one-per-action
+  //    duplicate check sees them. Only the server says which API key filed a
+  //    submission, so a filedBy in the request is dropped.
+  await hydrateSubmissions();
+  const metadata: Record<string, unknown> = { ...(body.metadata ?? {}) };
+  delete metadata.filedBy;
   const result = createSubmission(
     cv.data,
-    customerUserId,
+    customer.userId,
     av.data,
     pv.data,
     pt.data as ProofType,
-    { ...(body.metadata ?? {}), anonymous: true, email: emailNorm },
+    { ...metadata, anonymous: true, email: customer.email },
   );
 
   if (!result.success) {

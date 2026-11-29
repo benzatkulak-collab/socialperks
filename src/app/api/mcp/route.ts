@@ -414,17 +414,23 @@ const TOOLS: Tool[] = [
   {
     name: "submitProof",
     description:
-      "Submit proof of completion for a campaign action — a public URL to a post, a screenshot, a video, or platform-verified data. The submission enters a review queue (or auto-approves depending on the campaign's verification mode).",
+      "Submit a customer's proof of completion for one of the calling business's active campaigns — a public URL to a post, a screenshot, a video, or platform-verified data. The submission is the customer's, named by customerEmail: when the business approves it, the perk goes to that customer and the approval email, with the link to their perk, goes to that address. The submission enters the business's review queue, where the business (or its auto-review agent, if it runs one) approves or rejects it.",
     requiresAuth: true,
     // Counts against the monthly submissions quota on the business's
     // plan. On most plans the limit is per-month, not per-call.
     cost: { type: "plan", resource: "submissions", consumedPerCall: 1 },
     inputSchema: {
       type: "object",
-      required: ["campaignId", "actionId", "proofUrl", "proofType"],
+      required: ["campaignId", "actionId", "proofUrl", "proofType", "customerEmail"],
       properties: {
-        campaignId: { type: "string", description: "Campaign the submission applies to." },
+        campaignId: { type: "string", description: "Campaign the submission applies to. Must be an active campaign of the API key's business." },
         actionId: { type: "string", description: "Specific action being completed (must be allowed by the campaign)." },
+        customerEmail: {
+          type: "string",
+          description:
+            "Email of the customer who completed the action. The submission and its perk are theirs, and the approval email goes to this address. The same email always means the same customer.",
+          maxLength: 320,
+        },
         proofUrl: {
           type: "string",
           description: "Public URL of the proof. For url-type submissions, the platform verifier will fetch this.",

@@ -16,6 +16,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { db, InMemoryConnection } from "@/lib/db/connection";
 import { audit } from "@/lib/audit-log";
+import { captureError } from "@/lib/monitoring";
 
 const usingDb = !(db instanceof InMemoryConnection);
 
@@ -372,15 +373,16 @@ export function revokeApiKey(args: { id: string; businessId: string }): boolean 
 }
 
 /**
- * Asynchronously load ALL active api_keys from Postgres into the in-memory
- * cache. Called once per process at first import. Runs in the background
- * — verifyApiKey calls during the initial hydration window may return
- * null until the cache is warm, which is acceptable because Vercel's
- * instance affinity means most subsequent requests on the same instance
- * will hit a warm cache.
+ * Load ALL active api_keys from Postgres into the in-memory cache. True once
+ * the cache holds them (always, with no database configured); false if the
+ * query failed.
+ *
+ * A row for a key the cache already holds is skipped: this instance made or
+ * changed that key itself, so its copy is at least as new as the row, which
+ * may have been read before a revoke made here.
  */
-async function hydrateFromDb(): Promise<void> {
-  if (!usingDb) return;
+async function hydrateFromDb(): Promise<boolean> {
+  if (!usingDb) return true;
   try {
     const result = await db.query<{
       id: string; business_id: string; agent_name: string; key_hash: string;
@@ -392,6 +394,7 @@ async function hydrateFromDb(): Promise<void> {
        FROM api_keys WHERE active = true`
     );
     for (const r of result.rows) {
+      if (store.get(r.id)) continue;
       store.insert({
         id: r.id,
         businessId: r.business_id,
@@ -406,21 +409,91 @@ async function hydrateFromDb(): Promise<void> {
         expiresAt: r.expires_at ? new Date(r.expires_at) : null,
       });
     }
+    return true;
   } catch (e) {
-    console.error("[api-keys] hydrate failed:", e instanceof Error ? e.message : e);
+    captureError(e, { source: "api-keys.hydrate" });
+    return false;
   }
 }
 
-// Trigger hydration on module load. Runs in parallel with first request
-// handling — the cache is empty for the first ~100ms but warms quickly.
-let _hydratePromise: Promise<void> | null = null;
-function ensureHydrated(): Promise<void> {
-  if (!_hydratePromise) _hydratePromise = hydrateFromDb();
+/**
+ * After a failed load, how long before another may start. A request refused
+ * meanwhile is told to retry after the same time (Retry-After).
+ */
+export const API_KEYS_RETRY_AFTER_MS = 5_000;
+
+/**
+ * A load that has not answered by then counts as failed. The database
+ * connection has a connect timeout but no statement timeout, so a query can
+ * hang; without this, that instance would hold every key request and then
+ * answer 503 until it was replaced.
+ */
+const API_KEYS_LOAD_TIMEOUT_MS = 10_000;
+
+// True once the cache holds every active key in the database (from the
+// start, with no database configured).
+let keysLoaded = !usingDb;
+// The load in progress, or the one that succeeded. A failed load is dropped,
+// and the next starts no sooner than API_KEYS_RETRY_AFTER_MS later, so a
+// database that is down is not queried again by every key request.
+let _hydratePromise: Promise<boolean> | null = null;
+let lastFailedAt = Number.NEGATIVE_INFINITY;
+
+/** hydrateFromDb, counted as failed if it has not answered within API_KEYS_LOAD_TIMEOUT_MS. */
+function hydrateWithinTimeout(): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gaveUp = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), API_KEYS_LOAD_TIMEOUT_MS);
+    // Never keep a process alive just to give up on a load.
+    (timer as { unref?: () => void }).unref?.();
+  });
+  return Promise.race([hydrateFromDb(), gaveUp]).finally(() => clearTimeout(timer));
+}
+
+function ensureHydrated(): Promise<boolean> {
+  if (_hydratePromise) return _hydratePromise;
+  if (Date.now() - lastFailedAt < API_KEYS_RETRY_AFTER_MS) return Promise.resolve(false);
+  _hydratePromise = hydrateWithinTimeout().then((loaded) => {
+    if (loaded) {
+      keysLoaded = true;
+    } else {
+      lastFailedAt = Date.now();
+      _hydratePromise = null;
+    }
+    return loaded;
+  });
   return _hydratePromise;
 }
-// Eagerly start hydration so the cache is warm by the time the first
-// auth check runs.
+// Start loading when this module loads, so the keys are usually in memory
+// before the first key request arrives.
 void ensureHydrated();
+
+/**
+ * Wait until this instance's cache holds every active key in the database.
+ * Resolves false if that load failed (or failed within the last
+ * API_KEYS_RETRY_AFTER_MS); a later call tries again.
+ *
+ * verifyApiKey stays synchronous and reads only the cache, so on a cold
+ * instance it cannot see a key until this has resolved: a request that
+ * carries a key awaits it first (waitForApiKeys, src/app/api/v1/_shared.ts).
+ */
+export function apiKeysLoaded(): Promise<boolean> {
+  return ensureHydrated();
+}
+
+/**
+ * True when this key cannot be checked yet: it is well-formed, this
+ * instance does not hold it (not even as revoked or expired), and the
+ * database's keys have not loaded. It may well be valid, so a request
+ * refused for want of it should be told to retry, not that it is invalid.
+ */
+export function apiKeyNotYetCheckable(plaintext: string): boolean {
+  if (keysLoaded) return false;
+  const parsed = parseApiKey(plaintext);
+  if (!parsed) return false;
+  const incomingHash = hashApiKey(plaintext);
+  return !store.findByPrefix(parsed.prefix).some((c) => compareKeyHashes(c.keyHash, incomingHash));
+}
 
 /** Test helper. Do not call from production code. */
 export function _resetApiKeyStore(): void {

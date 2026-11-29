@@ -21,14 +21,16 @@
  * Answers: 200 and the stream; 204 No Content when this server streams
  * nothing (REALTIME_EVENTS, see src/lib/realtime/switch.ts) or the caller may
  * receive no events (204 also tells an EventSource to stop reconnecting);
- * 401 not signed in; 403 asking for another business's events.
+ * 401 not signed in; 503 with Retry-After when an API key could not be
+ * checked yet (this instance's keys have not loaded); 403 asking for another
+ * business's events.
  *
  * Does NOT use withTiming — sets up a ReadableStream directly.
  */
 
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
-import { authenticate, err, getQuery, unauthenticated, type Authenticated } from "../_shared";
+import { authenticate, err, getQuery, unauthenticated, waitForApiKeys, type Authenticated } from "../_shared";
 import { verifyJWT, sessionStore } from "@/lib/auth";
 import { eventPublisher } from "@/lib/realtime/publisher";
 import { realtimeEventsEnabled } from "@/lib/realtime/switch";
@@ -79,12 +81,17 @@ type Decision =
     };
 
 /** Everything GET checks before it opens a stream, for GET and HEAD alike. */
-function decide(req: NextRequest): Decision {
+async function decide(req: NextRequest): Promise<Decision> {
   if (!realtimeEventsEnabled()) return { stream: false, response: noStream() };
 
   const q = getQuery(req);
   const token = q.get("token");
   const requestedBusinessId = q.get("businessId");
+
+  // A `?token=` is a JWT or session token, never an API key; a key in the
+  // headers waits for this instance's key store to load (and if it still
+  // cannot be checked, unauthenticated() below answers 503).
+  if (!token) await waitForApiKeys(req);
 
   const caller = token ? authenticateToken(token) : authenticate(req);
   if (!caller) {
@@ -118,9 +125,12 @@ function decide(req: NextRequest): Decision {
 // ─── HEAD ───────────────────────────────────────────────────────────────────
 
 export async function HEAD(req: NextRequest): Promise<NextResponse> {
-  const decision = decide(req);
+  const decision = await decide(req);
   const status = decision.stream ? 200 : decision.response.status;
-  return new NextResponse(null, { status, headers: { "Cache-Control": "no-store" } });
+  const headers: Record<string, string> = { "Cache-Control": "no-store" };
+  const retryAfter = decision.stream ? null : decision.response.headers.get("Retry-After");
+  if (retryAfter) headers["Retry-After"] = retryAfter;
+  return new NextResponse(null, { status, headers });
 }
 
 // ─── GET ────────────────────────────────────────────────────────────────────
@@ -135,7 +145,7 @@ export async function HEAD(req: NextRequest): Promise<NextResponse> {
 const MAX_STREAM_MS = 15 * 60 * 1000;
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
-  const decision = decide(req);
+  const decision = await decide(req);
   if (!decision.stream) return decision.response;
   const { caller, effectiveBusinessId, forwards } = decision;
   const { user } = caller;

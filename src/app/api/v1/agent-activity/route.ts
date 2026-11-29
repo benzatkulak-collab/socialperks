@@ -18,7 +18,7 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, requireAuth, rateLimit, getQuery, withTiming } from "../_shared";
+import { ok, err, requireAuth, rateLimit, getQuery, withTiming, requireApiKeysLoaded } from "../_shared";
 import {
   getBusinessAgentActivity,
   getSingleAgentActivity,
@@ -46,6 +46,10 @@ export const GET = withTiming(async (req: NextRequest) => {
   if (!user.businessId) {
     return err("NO_BUSINESS", "Your account is not associated with a business.", 400);
   }
+
+  // Cold-start: summarize the loaded keys, never an empty cache.
+  const notLoaded = await requireApiKeysLoaded();
+  if (notLoaded) return notLoaded;
 
   const params = getQuery(req);
   const keyId = params.get("keyId");

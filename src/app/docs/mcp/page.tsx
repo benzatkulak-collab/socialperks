@@ -25,7 +25,7 @@ const TOOLS: Array<{ name: string; auth: "no" | "yes"; description: string }> = 
   { name: "listCampaigns",      auth: "yes", description: "List campaigns owned by the API key's business" },
   { name: "searchInfluencers",  auth: "no",  description: "Search influencers by platform / follower count" },
   { name: "createCampaign",     auth: "yes", description: "Launch a new campaign for the API key's business" },
-  { name: "submitProof",        auth: "yes", description: "Submit proof of completion for a campaign action" },
+  { name: "submitProof",        auth: "yes", description: "Submit a customer's proof of completion for a campaign action" },
   { name: "reviewSubmission",   auth: "yes", description: "Approve or reject a pending submission" },
   { name: "listSubmissions",    auth: "yes", description: "List submissions (filterable by status, campaign)" },
   { name: "getCampaignStats",   auth: "yes", description: "Aggregate stats for a campaign — completions, conversion, spend" },

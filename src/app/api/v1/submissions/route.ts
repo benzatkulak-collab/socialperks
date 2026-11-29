@@ -15,16 +15,22 @@ import {
   getQuery,
   paginate,
   withTiming,
+  type AuthUser,
 } from "../_shared";
 import { recordUsage } from "@/lib/multi-tenant/isolation";
 import { createSubmission, getSubmissions, getSubmissionById, hydrateSubmissions } from "@/lib/submissions";
+import { customerByEmail } from "@/lib/submissions/customer";
 import type { SubmissionFilters } from "@/lib/submissions";
 import type { ProofType, SubmissionStatus } from "@/lib/types";
 import { validateId, validateString, validateEnum } from "@/lib/security/validate";
 import { checkProofUrl } from "@/lib/verification/url-checker";
 import { findAction } from "@/lib/platforms";
 import { campaignManager } from "@/lib/campaign-state-machine";
-import { ensureCampaignLoaded, ensureBusinessCampaignsLoaded } from "@/lib/campaign-state-machine/persist";
+import {
+  ensureCampaignLoaded,
+  ensureCampaignLoadedChecked,
+  ensureBusinessCampaignsLoaded,
+} from "@/lib/campaign-state-machine/persist";
 import { eventPublisher } from "@/lib/realtime/publisher";
 
 // ─── GET ────────────────────────────────────────────────────────────────────
@@ -166,6 +172,8 @@ export const POST = withTiming(async (req: NextRequest) => {
     actionId?: string;
     proofUrl?: string;
     proofType?: string;
+    /** API keys only: the customer the proof is for. */
+    customerEmail?: unknown;
     metadata?: Record<string, unknown>;
   }>(req);
   if (body instanceof Response) return body;
@@ -173,11 +181,6 @@ export const POST = withTiming(async (req: NextRequest) => {
   // Validate campaignId
   const cv = validateId(body.campaignId);
   if (!cv.success) return err("INVALID_CAMPAIGN_ID", cv.error, 400);
-
-  // SECURITY: Force userId from authenticated user — never trust body.userId.
-  // Was an impersonation vector: any auth'd caller could submit on behalf
-  // of any other user by forging the userId field.
-  const uv = { success: true, data: user.id, error: undefined } as const;
 
   // Validate actionId
   const av = validateId(body.actionId);
@@ -191,14 +194,32 @@ export const POST = withTiming(async (req: NextRequest) => {
   const pt = validateEnum(body.proofType, "proofType", ["screenshot", "url", "video", "api_verified"] as const);
   if (!pt.success) return err("INVALID_PROOF_TYPE", pt.error, 400);
 
+  // Whose submission this is. SECURITY: never body.userId — that was an
+  // impersonation vector (any auth'd caller could submit on behalf of any
+  // other user by forging it). A signed-in account submits as itself; an API
+  // key, for the customer it names (see forCustomer). Only the server says
+  // which key filed a submission: a filedBy in the request is dropped.
+  const requestMetadata: Record<string, unknown> = { ...(body.metadata ?? {}) };
+  delete requestMetadata.filedBy;
+  let submitter = { userId: user.id, metadata: requestMetadata };
+  if (user.role === "agent") {
+    const filing = await forCustomer(user, cv.data, av.data, body.customerEmail, requestMetadata);
+    if (filing instanceof NextResponse) return filing;
+    submitter = filing;
+  }
+
+  // Cold-start: load the stored submissions first, so the one-per-action
+  // duplicate check below sees them, not only this instance's.
+  await hydrateSubmissions();
+
   // Create submission via the submissions engine
   const result = createSubmission(
     cv.data,
-    uv.data,
+    submitter.userId,
     av.data,
     pv.data,
     pt.data as ProofType,
-    body.metadata ?? {}
+    submitter.metadata
   );
 
   if (!result.success) {
@@ -256,6 +277,69 @@ export const POST = withTiming(async (req: NextRequest) => {
 
   return ok({ submission: result.data }, 201);
 });
+
+// ─── An API key's submission ────────────────────────────────────────────────
+
+/**
+ * Who an API key's submission belongs to, and the metadata stored with it.
+ *
+ * A key belongs to a business and files proof for that business's customers
+ * (the agent consent screen describes `write.submissions` as "Submit proofs
+ * on behalf of customers"). The customer is named by `customerEmail` and
+ * filed under the id the public /c form gives the same address
+ * (customerByEmail), so the perk lands in their wallet and the approval email
+ * with their perk link reaches them. That email is the one named here, set
+ * after the request's metadata so the request cannot point it, and the perk
+ * link, at another address. `filedBy` records which key filed it.
+ *
+ * As on the public form, the campaign must be active and accept the action.
+ * It must also be the key's own business's: an agent files only into its own
+ * business's review queue. An unknown campaign gets the same 403 as another
+ * business's, as in GET; a campaign that could not be read gets 503 with
+ * Retry-After, since the next try may well succeed.
+ */
+async function forCustomer(
+  user: AuthUser,
+  campaignId: string,
+  actionId: string,
+  customerEmail: unknown,
+  metadata: Record<string, unknown>,
+): Promise<{ userId: string; metadata: Record<string, unknown> } | NextResponse> {
+  if (customerEmail === undefined || customerEmail === null) {
+    return err(
+      "CUSTOMER_EMAIL_REQUIRED",
+      "An API key files proof for a customer: send customerEmail, the customer's email address.",
+      400,
+    );
+  }
+  const customer = customerByEmail(customerEmail, "customerEmail");
+  if (!customer.ok) return err("INVALID_CUSTOMER_EMAIL", customer.message, 400);
+
+  // A read that failed is not "no such campaign": tell the key to retry.
+  const read = await ensureCampaignLoadedChecked(campaignId);
+  if (!read.ok) {
+    return err("SERVICE_UNAVAILABLE", "The campaign cannot be read right now. Retry shortly.", 503, {
+      "Retry-After": "5",
+    });
+  }
+  const campaign = read.lifecycle;
+  if (!campaign || !user.businessId || campaign.businessId !== user.businessId) {
+    return err("TENANT_ACCESS_DENIED", "Cannot file submissions for another business's campaign", 403);
+  }
+  if (campaign.state !== "active") {
+    return err(
+      "CAMPAIGN_NOT_ACTIVE",
+      `Campaign is "${campaign.state}". Only active campaigns accept submissions.`,
+      409,
+    );
+  }
+  const allowed = campaign.actions;
+  if (Array.isArray(allowed) && allowed.length > 0 && !allowed.includes(actionId)) {
+    return err("ACTION_NOT_ALLOWED", "Action is not part of this campaign", 400);
+  }
+
+  return { userId: customer.userId, metadata: { ...metadata, email: customer.email, filedBy: user.id } };
+}
 
 // ─── First-submission notifier ──────────────────────────────────────────────
 
