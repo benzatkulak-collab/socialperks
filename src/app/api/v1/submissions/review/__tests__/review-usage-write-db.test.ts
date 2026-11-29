@@ -15,7 +15,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
 
-const { dbQuery } = vi.hoisted(() => ({ dbQuery: vi.fn() }));
+// Every query answers "no rows" from the start: the stores read Postgres when
+// their modules load, and a read that fails there is not tried again at once.
+const { dbQuery } = vi.hoisted(() => ({ dbQuery: vi.fn(async () => ({ rows: [], rowCount: 0, duration: 0 })) }));
 
 vi.mock("@/lib/db/connection", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/lib/db/connection")>();
