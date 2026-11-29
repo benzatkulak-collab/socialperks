@@ -63,8 +63,6 @@ interface Write {
   skip?: string[];
   /** Other ways a call may be waited for, with why. */
   alsoWaited?: RegExp;
-  /** Files not yet covered, each with the reason. */
-  notYet?: Record<string, string>;
 }
 
 const WRITES: Write[] = [
@@ -94,11 +92,6 @@ const WRITES: Write[] = [
     atLeast: 22,
     // An agent run's decisions are audited together: pushed here, then awaited with Promise.all.
     alsoWaited: /\.push\($/,
-    notYet: {
-      "lib/auth/api-keys.ts":
-        "createApiKey and revokeApiKey answer synchronously, and their own api_keys writes are not awaited " +
-        "either; the API-key instance-sync work changes both functions, and these rows go with it.",
-    },
   },
 ];
 
@@ -106,7 +99,6 @@ describe("durable writes", () => {
   it.each(WRITES.map((w) => [w.what, w] as const))("%s: every call is waited for", (_what, w) => {
     const all = calls(w.call, w.skip);
     const notWaited = all
-      .filter(({ file }) => !(w.notYet && file in w.notYet))
       .filter(({ before }) => !WAITED.test(before) && !(w.alsoWaited?.test(before) ?? false))
       .map(({ where }) => where);
 
