@@ -69,11 +69,13 @@ interface Session {
 class SessionStore {
   private sessions = new Map<string, Session>();
   /**
-   * Tokens this instance signed out, or dropped as expired. A load from
-   * Postgres can read a session before its sign-out deletes the row; this
-   * keeps that copy out, and tells such a token apart from one not yet loaded.
+   * Session tokens this instance signed out, or dropped as expired, with when.
+   * A load from Postgres can read a session before its sign-out deletes the
+   * row; this keeps that copy out, and tells such a token apart from one not
+   * yet loaded. At most MAX_ENDED_SESSIONS, oldest dropped first, and none
+   * older than a session can live (pruneExpired).
    */
-  private ended = new Set<string>();
+  private ended = new Map<string, number>();
   private readonly maxAge = 7 * 24 * 60 * 60 * 1000; // 7 days
   private createCounter = 0;
 
@@ -98,7 +100,7 @@ class SessionStore {
     if (!session) return null;
     if (Date.now() > session.expiresAt) {
       this.sessions.delete(token);
-      this.ended.add(token);
+      this.end(token);
       void destroySessionInDb(token);
       return null;
     }
@@ -106,15 +108,31 @@ class SessionStore {
   }
 
   /**
-   * Sign a session out. The stored row is deleted whether or not this
-   * instance holds the session: on a new instance it may be stored but not
-   * loaded yet. True when this instance held it.
+   * Sign a session out. True when this instance held it.
+   *
+   * The stored row is deleted whether or not this instance holds the session:
+   * on a new instance it may be stored but not loaded yet. Only a well-formed
+   * session token can have a row, so anything else (the access JWT a
+   * browser's sign-out sends, or junk) touches neither the database nor this
+   * store, and a token already signed out here is not deleted again.
    */
   destroy(token: string): boolean {
     const removed = this.sessions.delete(token);
-    this.ended.add(token);
-    void destroySessionInDb(token);
+    if (removed || (isSessionToken(token) && !this.ended.has(token))) {
+      this.end(token);
+      void destroySessionInDb(token);
+    }
     return removed;
+  }
+
+  /** Remember a session token as ended here, within MAX_ENDED_SESSIONS. */
+  private end(token: string): void {
+    this.ended.delete(token);
+    this.ended.set(token, Date.now());
+    if (this.ended.size > MAX_ENDED_SESSIONS) {
+      const oldest = this.ended.keys().next().value;
+      if (oldest !== undefined) this.ended.delete(oldest);
+    }
   }
 
   /**
@@ -144,6 +162,10 @@ class SessionStore {
         pruned += 1;
       }
     }
+    // A token ended longer ago than a session lives has no row a load could return.
+    for (const [token, endedAt] of this.ended) {
+      if (now - endedAt > this.maxAge) this.ended.delete(token);
+    }
     if (pruned > 0) {
       console.warn(`[SessionStore] Pruned ${pruned} expired session(s). Active: ${this.sessions.size}`);
     }
@@ -152,6 +174,9 @@ class SessionStore {
 }
 
 export const sessionStore = new SessionStore();
+
+/** The most signed-out or expired session tokens an instance remembers. */
+export const MAX_ENDED_SESSIONS = 10_000;
 
 // ─── Postgres write-through ─────────────────────────────────────────────────
 

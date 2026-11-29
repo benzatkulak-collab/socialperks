@@ -237,7 +237,9 @@ describe("a session-token request when the sessions cannot be loaded", () => {
     const res = await call(bearer(TOKEN));
 
     expect(res.status).toBe(503);
-    expect((await res.json().catch(() => ({ error: { code: "SERVICE_UNAVAILABLE" } }))).error.code).toBe("SERVICE_UNAVAILABLE");
+    // A HEAD answer has no body to read; every other answer says why.
+    const text = await res.text();
+    if (text) expect(JSON.parse(text).error.code).toBe("SERVICE_UNAVAILABLE");
     expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
   });
 
@@ -328,7 +330,78 @@ describe("the sign-in route's session checks on a cold instance", () => {
   });
 });
 
+describe("a session load that does not answer", () => {
+  it("is given up after 10 seconds, so a request once Retry-After has passed starts a new load", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let databaseAnswers = false;
+    database(() => (databaseAnswers ? Promise.resolve([rowFor(TOKEN)]) : new Promise<SessionRow[]>(() => {})));
+    const call = await webhooks.load(); // this instance's load starts, and hangs
+    await vi.advanceTimersByTimeAsync(10_000);
+    databaseAnswers = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    const pending = call(bearer(TOKEN));
+    await vi.advanceTimersByTimeAsync(0);
+    const res = await Promise.race([pending, new Promise<null>((resolve) => setImmediate(() => resolve(null)))]);
+
+    expect(res?.status).toBe(200);
+    expect(sessionLoads()).toBe(2);
+  });
+});
+
+describe("an expired session on a cold instance", () => {
+  it("gets 401, not 503, while the sessions cannot be loaded", async () => {
+    database(fails);
+    const call = await webhooks.load();
+    const { sessionStore } = await import("@/lib/auth");
+    const made = sessionStore.create(OWNER, "business", "owner@example.test", BIZ);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 8 * 24 * 3_600_000); // past its 7 days
+
+    expect((await call(bearer(made.token))).status).toBe(401);
+  });
+});
+
 describe("signing out on a cold instance", () => {
+  it("sends no DELETE, and keeps nothing, for a token that is not a session token", async () => {
+    database(fails);
+    const { POST } = await import("../auth/route");
+    const { sessionStore, signJWT } = await import("@/lib/auth");
+    const jwt = signJWT({ sub: OWNER, role: "business", email: "owner@example.test", businessId: BIZ, type: "access" });
+
+    // A browser's sign-out sends its access cookie, a JWT; anyone may send junk.
+    await POST(request("/api/v1/auth", {}, "POST", { action: "logout", token: jwt }));
+    await POST(request("/api/v1/auth", {}, "POST", { action: "logout", token: "x".repeat(5_000) }));
+    await pause();
+
+    expect(sessionDeletes()).toEqual([]);
+    expect(sessionStore.knows(jwt)).toBe(false);
+    expect(sessionStore.knows("x".repeat(5_000))).toBe(false);
+  });
+
+  it("deletes a signed-out session's row once, however often it is signed out", async () => {
+    database(fails);
+    const { POST } = await import("../auth/route");
+
+    for (let i = 0; i < 3; i++) await POST(request("/api/v1/auth", {}, "POST", { action: "logout", token: TOKEN }));
+    await pause();
+
+    expect(sessionDeletes()).toEqual([[TOKEN]]);
+  });
+
+  it("remembers at most MAX_ENDED_SESSIONS signed-out tokens, dropping the oldest", async () => {
+    database(fails);
+    await webhooks.load();
+    const { sessionStore, MAX_ENDED_SESSIONS } = await import("@/lib/auth");
+    const tokenNo = (i: number) => i.toString(16).padStart(64, "0");
+
+    for (let i = 0; i <= MAX_ENDED_SESSIONS; i++) sessionStore.destroy(tokenNo(i));
+
+    expect(sessionStore.knows(tokenNo(0))).toBe(false);
+    expect(sessionStore.knows(tokenNo(1))).toBe(true);
+    expect(sessionStore.knows(tokenNo(MAX_ENDED_SESSIONS))).toBe(true);
+  });
+
   it("deletes the stored session, though this instance has not loaded it", async () => {
     database(() => new Promise<SessionRow[]>(() => {})); // the session load never answers
     const { POST } = await import("../auth/route");
