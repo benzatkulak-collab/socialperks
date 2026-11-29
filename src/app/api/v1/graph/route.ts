@@ -9,10 +9,13 @@
  *   - cross_promotions     (requires businessId)
  *
  * Rate limit: relaxed
- * Auth: required. The three questions about a named business
- * (similar_businesses, overlapping_audiences, cross_promotions) are answered
- * only for that business's own login or API key, or for the founder
- * (role "admin").
+ * Auth: required, and every answer is limited to the caller's own data unless
+ * the caller is the founder (role "admin"):
+ *   - similar_businesses, overlapping_audiences, cross_promotions: only for
+ *     the named business's own login or API key;
+ *   - viral_campaigns: a business gets only its own campaigns; an account
+ *     with no business is refused;
+ *   - influencer_network: only for that influencer's own account.
  */
 
 import type { NextRequest } from "next/server";
@@ -135,7 +138,12 @@ export const GET = withTiming(async (req: NextRequest) => {
         limit = lv.data;
       }
 
-      return ok(getViralCampaigns(limit));
+      // The founder ranks every business's campaigns, a business only its own.
+      if (auth.role === "admin") return ok(getViralCampaigns(limit));
+      if (!auth.businessId) {
+        return err("FORBIDDEN", "You can only ask about your own business's campaigns", 403);
+      }
+      return ok(getViralCampaigns(limit, auth.businessId));
     }
 
     case "influencer_network": {
@@ -145,6 +153,11 @@ export const GET = withTiming(async (req: NextRequest) => {
       }
       const v = validateId(infId);
       if (!v.success) return err("INVALID_INFLUENCER_ID", v.error, 400);
+      // The answer names other businesses and their campaigns, so it is the
+      // influencer's own, or the founder's.
+      if (auth.role !== "admin" && auth.id !== v.data) {
+        return err("FORBIDDEN", "You can only ask about your own network", 403);
+      }
 
       return ok(getInfluencerNetwork(v.data));
     }

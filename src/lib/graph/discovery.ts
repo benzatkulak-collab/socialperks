@@ -402,14 +402,20 @@ export function findOverlappingAudiences(
 /**
  * Rank campaigns by viral potential using the graph engine's
  * viral potential scoring. Only considers campaigns that have
- * at least one participant edge in the graph.
+ * at least one participant edge in the graph. With `onlyBusinessId`,
+ * only that business's campaigns are ranked.
  */
-export function getViralCampaigns(limit: number = 10): ViralCampaign[] {
+export function getViralCampaigns(
+  limit: number = 10,
+  onlyBusinessId?: string
+): ViralCampaign[] {
   const campaignNodes = socialGraph.getNodes("campaign");
 
   const scored: ViralCampaign[] = [];
 
   for (const node of campaignNodes) {
+    // Filter before ranking and limiting, so a business's limit counts its own campaigns.
+    if (onlyBusinessId !== undefined && node.properties.businessId !== onlyBusinessId) continue;
     const potential = socialGraph.getViralPotential(node.id);
     if (potential.participantCount === 0) continue;
 

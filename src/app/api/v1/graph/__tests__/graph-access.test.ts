@@ -5,8 +5,8 @@
  *   - a business naming another business        → 403
  *   - a signed-in account with no business       → 403
  *   - a business naming itself, or the founder   → 200
- * The other two questions (`viral_campaigns`, `influencer_network`) name no
- * business and are unchanged.
+ * The other two questions (`viral_campaigns`, `influencer_network`) are tested
+ * in graph-platform-reads.test.ts.
  *
  * "b1" and "b2" are businesses in the demo seed data; b1's results are the
  * other three seed businesses in the same city (b2, b11, b13). All other ids
@@ -77,11 +77,6 @@ describe("GET /api/v1/graph — a signed-in account with no business", () => {
     const { status, json } = await graph(`type=${type}&businessId=b1`, influencer);
     expect(status).toBe(403);
     expect(json.success).toBe(false);
-  });
-
-  it("is still answered viral_campaigns, which names no business", async () => {
-    const { status } = await graph("type=viral_campaigns", influencer);
-    expect(status).toBe(200);
   });
 });
 
