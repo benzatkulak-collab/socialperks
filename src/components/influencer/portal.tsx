@@ -98,8 +98,17 @@ export function InfluencerPortal({
 
   const [showSubmitModal, setShowSubmitModal] = useState<MarketplaceCampaign | null>(null);
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
-  // Why the last proof was not submitted (a refusal, or no answer), until the next try.
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  // Which opening of the proof dialog is on screen (null when none is). A
+  // proof's answer goes to the dialog it was sent from only while that same
+  // opening is still on screen, never to one opened since.
+  const openDialogRef = useRef<number | null>(null);
+  const dialogOpenings = useRef(0);
+  // Why the open dialog's last try was not submitted (a refusal, or no
+  // answer), until its next try. The dialog stays open, with what was typed.
+  const [dialogError, setDialogError] = useState<string | null>(null);
+  // The same, for a proof whose dialog had closed (or been replaced) before
+  // its answer came. It stays on the page until dismissed.
+  const [submitError, setSubmitError] = useState<{ campaignId: string; campaignName: string; message: string } | null>(null);
 
   // Dispute flow state
   const [disputeId, setDisputeId] = useState<string | null>(null);
@@ -230,6 +239,9 @@ export function InfluencerPortal({
   }, [submissions]);
 
   const handleApply = useCallback((campaign: MarketplaceCampaign) => {
+    dialogOpenings.current += 1;
+    openDialogRef.current = dialogOpenings.current;
+    setDialogError(null);
     setShowSubmitModal(campaign);
   }, []);
 
@@ -250,7 +262,10 @@ export function InfluencerPortal({
     // POST to backend. "Submitted!" only when the server filed the proof: it
     // refuses one for a campaign that does not exist, is not active, or does
     // not offer the action, and then the influencer sees why.
-    setSubmitError(null);
+    const sentFrom = openDialogRef.current;
+    setDialogError(null);
+    // A new try for this campaign replaces what the page said about its last one.
+    setSubmitError((e) => (e?.campaignId === campaign.id ? null : e));
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
     let notSubmitted: string | null = null;
@@ -275,11 +290,22 @@ export function InfluencerPortal({
     } finally {
       clearTimeout(timeout);
     }
-    setShowSubmitModal(null);
+    // Is the dialog this proof was sent from still on screen?
+    const stillOpen = sentFrom !== null && openDialogRef.current === sentFrom;
     if (notSubmitted) {
       setSubmitSuccess(null);
-      setSubmitError(notSubmitted);
+      if (stillOpen) {
+        // The dialog stays open, with what was typed, for the next try.
+        setDialogError(notSubmitted);
+      } else {
+        setSubmitError({ campaignId: campaign.id, campaignName: campaign.campaignName, message: notSubmitted });
+      }
       return;
+    }
+    // Filed: close its dialog, but never one opened since.
+    if (stillOpen) {
+      openDialogRef.current = null;
+      setShowSubmitModal(null);
     }
     // Show it at once, then sync with the server.
     addOptimistic({
@@ -301,7 +327,13 @@ export function InfluencerPortal({
     submitSuccessTimer.current = setTimeout(() => setSubmitSuccess(null), 3000);
   }, [influencer.id, addOptimistic, refreshSubmissions]);
 
-  const handleCloseSubmitModal = useCallback(() => setShowSubmitModal(null), []);
+  // A refusal the dialog showed goes with it. An answer that comes after it
+  // closed shows on the page.
+  const handleCloseSubmitModal = useCallback(() => {
+    openDialogRef.current = null;
+    setDialogError(null);
+    setShowSubmitModal(null);
+  }, []);
 
   const handleGoToDiscover = useCallback(() => setPage("discover"), []);
 
@@ -391,11 +423,11 @@ export function InfluencerPortal({
         </div>
       </nav>
 
-      {/* Not submitted: the server's reason, or no answer */}
+      {/* Not submitted, after its dialog had closed: the server's reason, or no answer */}
       {submitError && (
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pt-4">
           <div className="flex items-start justify-between gap-3 bg-brand-red/10 border border-brand-red/30 rounded-xl px-4 py-3 text-sm text-brand-red font-medium" role="alert">
-            <span>Not submitted. {submitError}</span>
+            <span>Your proof for &quot;{submitError.campaignName}&quot; was not submitted. {submitError.message}</span>
             <button type="button" onClick={() => setSubmitError(null)} className="shrink-0 underline" aria-label="Dismiss">
               Dismiss
             </button>
@@ -823,6 +855,7 @@ export function InfluencerPortal({
             handleSubmitProof(withChosenAction(showSubmitModal, actionId), proofUrl, proofType, notes)
           }
           onClose={handleCloseSubmitModal}
+          submitError={dialogError}
         />
       )}
     </div>

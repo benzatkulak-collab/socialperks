@@ -159,18 +159,18 @@ describe("SessionStore", () => {
   });
 
   describe("destroy", () => {
-    it("removes the session", () => {
+    it("removes the session", async () => {
       const session = sessionStore.create("user4", "business", "user4@test.com", "biz4");
       expect(sessionStore.get(session.token)).not.toBeNull();
 
-      const result = sessionStore.destroy(session.token);
-      expect(result).toBe(true);
+      const result = await sessionStore.destroy(session.token);
+      expect(result).toEqual({ ended: true, recorded: true });
       expect(sessionStore.get(session.token)).toBeNull();
     });
 
-    it("returns false for non-existent token", () => {
-      const result = sessionStore.destroy("does-not-exist");
-      expect(result).toBe(false);
+    it("ends nothing for a non-existent token", async () => {
+      const result = await sessionStore.destroy("does-not-exist");
+      expect(result).toEqual({ ended: false, recorded: true });
     });
   });
 });

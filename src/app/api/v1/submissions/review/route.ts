@@ -246,8 +246,11 @@ export const POST = withTiming(async (req: NextRequest) => {
     if (lifecycle && lifecycle.state === "active") {
       try {
         const after = campaignManager.recordCompletion(submission.campaignId);
-        // Persist the incremented completion count (and any auto-end) durably.
-        void persistLifecycle(after.lifecycle);
+        // Persist the incremented completion count (and any auto-end) durably,
+        // so other instances check submissions against it. Awaited before
+        // answering: see persistLifecycle. It never throws, so this catch
+        // still covers recordCompletion alone.
+        await persistLifecycle(after.lifecycle);
       } catch (e) {
         console.warn(`[Campaign] Failed to record completion for campaign ${submission.campaignId}:`, e instanceof Error ? e.message : e);
       }

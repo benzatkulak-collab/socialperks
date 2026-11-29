@@ -97,13 +97,12 @@ async function fetchDripUsers(): Promise<DripUser[] | null> {
         const role: "business" | "influencer" =
           row.influencer_id ? "influencer" : "business";
 
-        // hasCampaigns + plan derive from in-process state. hasCampaigns is
-        // best-effort: if the campaign manager is cold for a given business,
-        // it reports false and the user falls into the "didn't launch yet"
-        // branch — which is exactly the user we most want to email anyway.
-        // The plan is not: both handlers read the subscriptions first
-        // (hydrateSubscriptions), so a paying business is not sent the day-14
-        // upgrade email.
+        // hasCampaigns + plan derive from in-process state. The plan is read
+        // first by both handlers (hydrateSubscriptions), so a paying business
+        // is not sent the day-14 upgrade email. hasCampaigns is not: the drip
+        // does not load the business's campaigns, so on a new instance a
+        // business that has launched reads as having none and can be sent the
+        // day-3 "launch your first campaign" email. A known gap.
         const businessId = row.business_id ?? "";
         const campaignCount = businessId
           ? campaignManager.listByBusiness(businessId).length

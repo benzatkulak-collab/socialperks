@@ -24,6 +24,8 @@ export interface SentRequest {
   /** The body parsed as JSON when it is a JSON string. */
   body: unknown;
   credentials: RequestCredentials | undefined;
+  /** The request's AbortSignal, when the code gave it one. */
+  signal: AbortSignal | undefined;
 }
 
 /** Builds one response; it sees the request, so a route can follow the server's rules. */
@@ -166,6 +168,19 @@ export function listOf(key: string, items: unknown[]): FixedAnswer {
   return okWith({ [key]: items, total: items.length, page: 1, perPage: 20, totalPages: 1 });
 }
 
+/**
+ * No answer ever comes. Like the browser's fetch, the request fails with an
+ * AbortError once its signal fires (the caller gave up waiting).
+ */
+export const noAnswer: Answer = (req) =>
+  new Promise<Response>((_resolve, reject) => {
+    req.signal?.addEventListener(
+      "abort",
+      () => reject(new DOMException("The operation was aborted.", "AbortError")),
+      { once: true },
+    );
+  });
+
 /** A promise the test settles by hand, to hold an answer back. */
 export function heldAnswer(): { answer: Answer; release: (res: Response) => void } {
   let release!: (res: Response) => void;
@@ -191,7 +206,15 @@ export function fakeApi(routes: Record<string, Answer[]>) {
         body = init.body;
       }
     }
-    const sent: SentRequest = { method, path, url, headers: new Headers(init.headers), body, credentials: init.credentials };
+    const sent: SentRequest = {
+      method,
+      path,
+      url,
+      headers: new Headers(init.headers),
+      body,
+      credentials: init.credentials,
+      signal: init.signal ?? undefined,
+    };
     requests.push(sent);
 
     // Like the browser: a request whose signal has already fired never leaves.
