@@ -8,11 +8,18 @@ export function SubmissionModal({
   campaign,
   onSubmit,
   onClose,
+  submitError = null,
 }: {
   campaign: MarketplaceCampaign;
   /** `actionId` is the campaign action the influencer says the proof is for. */
   onSubmit: (proofUrl: string, proofType: string, notes: string, actionId: string) => void;
   onClose: () => void;
+  /**
+   * Why the last try was not submitted: the server's reason, or that no
+   * answer came. The dialog stays open with what was typed, so the next try
+   * needs no retyping.
+   */
+  submitError?: string | null;
 }) {
   const [actionId, setActionId] = useState(campaign.actionId);
   const [proofUrl, setProofUrl] = useState("");
@@ -129,7 +136,11 @@ export function SubmissionModal({
           </div>
         </div>
 
-        {error && <div className="text-xs text-brand-red mb-3" role="alert" aria-live="polite">{error}</div>}
+        {(error || submitError) && (
+          <div className="text-xs text-brand-red mb-3" role="alert" aria-live="polite">
+            {error || `Not submitted. ${submitError}`}
+          </div>
+        )}
 
         <div className="flex gap-3">
           <Button fullWidth onClick={handleSubmit}>
