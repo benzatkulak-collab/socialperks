@@ -7,7 +7,7 @@
  */
 
 import type { NextRequest, NextResponse } from "next/server";
-import { ok, err, getUser, rateLimit, withTiming } from "../_shared";
+import { ok, err, getUser, rateLimit, withTiming, subscriptionsUnavailable } from "../_shared";
 import { emailProvider } from "@/lib/email";
 import {
   getDueEmails,
@@ -22,6 +22,7 @@ import {
 import { db, InMemoryConnection } from "@/lib/db/connection";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { getBusinessPlan } from "@/lib/billing/enforcement";
+import { hydrateSubscriptions } from "@/lib/billing/store";
 import { isInternalApiKey } from "@/lib/security/internal-key";
 import { createTimeBudget, cronTimeBudgetMs } from "@/lib/cron/time-budget";
 
@@ -92,11 +93,13 @@ async function fetchDripUsers(): Promise<DripUser[]> {
         const role: "business" | "influencer" =
           row.influencer_id ? "influencer" : "business";
 
-        // hasCampaigns + plan derive from in-process state. These are
-        // best-effort: if the campaign manager or subscription cache is
-        // cold for a given business, hasCampaigns reports false and the
-        // user falls into the "didn't launch yet" branch — which is
-        // exactly the user we most want to email anyway.
+        // hasCampaigns + plan derive from in-process state. hasCampaigns is
+        // best-effort: if the campaign manager is cold for a given business,
+        // it reports false and the user falls into the "didn't launch yet"
+        // branch — which is exactly the user we most want to email anyway.
+        // The plan is not: both handlers read the subscriptions first
+        // (hydrateSubscriptions), so a paying business is not sent the day-14
+        // upgrade email.
         const businessId = row.business_id ?? "";
         const campaignCount = businessId
           ? campaignManager.listByBusiness(businessId).length
@@ -195,6 +198,9 @@ export const POST = withTiming(async (req: NextRequest) => {
   const denied = authorize(req);
   if (denied) return denied;
 
+  // The day-14 upgrade email goes only to a business not on a paid plan, so
+  // read the plans first. If that read failed, send nothing: retry.
+  if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
   const users = await fetchDripUsers();
   // Cold-start: load already-sent steps from Postgres so a fresh serverless
   // instance doesn't re-blast the whole onboarding sequence (the in-memory
@@ -253,6 +259,8 @@ export const GET = withTiming(async (req: NextRequest) => {
   const denied = authorize(req);
   if (denied) return denied;
 
+  // Pending counts apply the day-14 step's plan condition: read the plans first.
+  if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
   const users = await fetchDripUsers();
 
   // Count users at each stage for each sequence

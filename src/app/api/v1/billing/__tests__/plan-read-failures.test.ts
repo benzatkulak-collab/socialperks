@@ -19,7 +19,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
 
-const { dbQuery } = vi.hoisted(() => ({ dbQuery: vi.fn() }));
+const { dbQuery, emailSend } = vi.hoisted(() => ({ dbQuery: vi.fn(), emailSend: vi.fn() }));
 
 vi.mock("@/lib/db/connection", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/lib/db/connection")>();
@@ -27,6 +27,10 @@ vi.mock("@/lib/db/connection", async (importOriginal) => {
   return { ...real, db: { query: (...args: unknown[]) => dbQuery(...args) }, getInMemoryStore: () => null };
 });
 vi.mock("@/lib/monitoring", () => ({ captureError: vi.fn() }));
+vi.mock("@/lib/email", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/email")>();
+  return { ...real, emailProvider: { send: (...args: unknown[]) => emailSend(...args) } };
+});
 
 const BIZ = "biz_test_plan_reads";
 const OWNER = "usr_test_plan_reads_owner";
@@ -34,6 +38,8 @@ const FREE_BIZ = "biz_test_plan_reads_free";
 const CAMPAIGN = "camp_test_plan_reads";
 const STORED = "sub_test_plan_reads_stored";
 const CRON_SECRET = "test-cron-secret-plan-reads";
+const DRIP_KEY = "test-drip-key-plan-reads";
+const UPGRADE_SUBJECT = "Unlock more with Social Perks Pro";
 
 // ─── The database ───────────────────────────────────────────────────────────
 
@@ -46,11 +52,21 @@ let reads: {
   businessCampaigns: Read;
   submissions: Read;
   activeCampaigns: Read;
+  users: Read;
+  dripSends: Read;
 };
 
 const fails: Read = () => {
   throw new Error("connection terminated");
 };
+
+/**
+ * The stored subscription, read as slowly as a real database: the billing
+ * store's warm-up read, started when the route loads, has not finished when
+ * the route reads the plan unless the route waits for it.
+ */
+const proSubscriptionSlowly: Read = () =>
+  new Promise((resolve) => setTimeout(() => resolve([proSubscriptionRow()]), 20));
 
 async function fakeQuery(sql: string) {
   const s = sql.replace(/\s+/g, " ").trim();
@@ -61,6 +77,8 @@ async function fakeQuery(sql: string) {
     else if (/from launched_campaign_state where business_id = /i.test(s)) read = reads.businessCampaigns;
     else if (/from launched_campaign_state where state = 'active' order by/i.test(s)) read = reads.activeCampaigns;
     else if (/from campaign_submissions_v2/i.test(s)) read = reads.submissions;
+    else if (/from users where deleted_at is null and email_verified/i.test(s)) read = reads.users;
+    else if (/from drip_sends/i.test(s)) read = reads.dripSends;
     else if (/count\(\*\)/i.test(s)) read = () => [{ count: 0 }];
   }
   const rows = read ? await read() : [];
@@ -126,6 +144,25 @@ function storedSubmissionRow() {
   };
 }
 
+/** The owner of `businessId`, signed up 15 days ago, as the drip reads `users`. */
+function ownerUserRow(businessId = BIZ) {
+  return {
+    id: `${OWNER}_${businessId}`,
+    email: "pat.sample@example.test",
+    name: "Pat Sample",
+    role: "business",
+    business_id: businessId,
+    influencer_id: null,
+    created_at: new Date(Date.now() - 15 * 86_400_000).toISOString(),
+  };
+}
+
+/** Steps 0-2 of the business sequence already sent, so only day 14's upgrade email is due. */
+const firstThreeSent = (userId: string) => () => [0, 1, 2].map((step_index) => ({ user_id: userId, step_index }));
+
+/** The subjects of the emails sent. */
+const sentSubjects = () => emailSend.mock.calls.map(([msg]) => (msg as { subject: string }).subject);
+
 /** The queries that paused campaigns. */
 const pauses = () =>
   dbQuery.mock.calls.filter(([sql]) => /set state = 'paused'/i.test(String(sql).replace(/\s+/g, " ")));
@@ -165,6 +202,28 @@ async function billing(body: Record<string, unknown>): Promise<Response> {
   return POST(await post("/api/v1/billing", { businessId: BIZ, ...body }));
 }
 
+async function drip(): Promise<Response> {
+  const { POST } = await import("../../drip/route");
+  ip += 1;
+  return POST(new NextRequest("http://localhost/api/v1/drip", {
+    method: "POST",
+    headers: { "x-api-key": DRIP_KEY, "x-nf-client-connection-ip": `10.7.1.${ip}` },
+  }));
+}
+
+async function founderOverview(): Promise<Response> {
+  const { GET } = await import("../../admin/founder-overview/route");
+  const { signJWT } = await import("@/lib/auth");
+  ip += 1;
+  const founder = "usr_test_plan_reads_founder";
+  return GET(new NextRequest("http://localhost/api/v1/admin/founder-overview", {
+    headers: {
+      authorization: `Bearer ${signJWT({ sub: founder, role: "admin", email: `${founder}@example.test`, businessId: null, type: "access" })}`,
+      "x-nf-client-connection-ip": `10.7.2.${ip}`,
+    },
+  }));
+}
+
 async function sweep(): Promise<Response> {
   const { GET } = await import("../../cron/campaign-sweeps/route");
   return GET(new NextRequest("http://localhost/api/v1/cron/campaign-sweeps", {
@@ -187,14 +246,19 @@ function afterRetryAfter(): void {
 beforeEach(() => {
   dbQuery.mockReset();
   dbQuery.mockImplementation(fakeQuery);
+  emailSend.mockReset();
+  emailSend.mockResolvedValue({ success: true });
   reads = {
     subscriptions: () => [proSubscriptionRow()],
     campaign: () => [],
     businessCampaigns: () => [],
     submissions: () => [],
     activeCampaigns: () => [],
+    users: () => [],
+    dripSends: () => [],
   };
   vi.stubEnv("CRON_SECRET", CRON_SECRET);
+  vi.stubEnv("DRIP_API_KEY", DRIP_KEY);
   vi.stubEnv("NEXT_PUBLIC_SITE_URL", "http://localhost");
   // A new instance: every store empty, every warm-up read still to run.
   vi.resetModules();
@@ -235,6 +299,18 @@ describe("POST /api/v1/billing when the subscriptions cannot be read", () => {
       successUrl: "http://localhost/dashboard/billing?ok=1",
       cancelUrl: "http://localhost/dashboard/billing",
     }));
+  });
+
+  it("create_portal answers 503, not a portal for a made-up customer", async () => {
+    reads.subscriptions = fails;
+    await expectRetryLater(await billing({ action: "create_portal", returnUrl: "http://localhost/dashboard/billing" }));
+  });
+
+  it("create_portal opens the stored customer's portal on a new instance", async () => {
+    reads.subscriptions = proSubscriptionSlowly;
+    const res = await billing({ action: "create_portal", returnUrl: "http://localhost/dashboard/billing" });
+    expect(res.status).toBe(200);
+    expect((await res.json()).data.customerId).toBe("cus_test_plan_reads");
   });
 
   it("does not read the subscriptions again before Retry-After has passed", async () => {
@@ -393,5 +469,51 @@ describe("GET /api/v1/cron/campaign-sweeps when the subscriptions cannot be read
     expect(res.status).toBe(200);
     expect(pauses()).toHaveLength(1);
     expect(pauses()[0][1]).toEqual([[`${CAMPAIGN}_free_old`]]);
+  });
+});
+
+// ─── POST /api/v1/drip ──────────────────────────────────────────────────────
+
+describe("POST /api/v1/drip and the day-14 upgrade email", () => {
+  it("is not sent to a Professional business on a new instance", async () => {
+    reads.subscriptions = proSubscriptionSlowly;
+    reads.users = () => [ownerUserRow()];
+    reads.dripSends = firstThreeSent(ownerUserRow().id);
+    expect((await drip()).status).toBe(200);
+    expect(sentSubjects()).not.toContain(UPGRADE_SUBJECT);
+  });
+
+  it("is still sent to a free business", async () => {
+    reads.users = () => [ownerUserRow(FREE_BIZ)];
+    reads.dripSends = firstThreeSent(ownerUserRow(FREE_BIZ).id);
+    expect((await drip()).status).toBe(200);
+    expect(sentSubjects()).toEqual([UPGRADE_SUBJECT]);
+  });
+
+  it("answers 503 and sends nothing when the subscriptions cannot be read", async () => {
+    reads.users = () => [ownerUserRow()];
+    reads.dripSends = firstThreeSent(ownerUserRow().id);
+    reads.subscriptions = fails;
+    const res = await drip();
+    expect(emailSend).not.toHaveBeenCalled();
+    await expectRetryLater(res);
+  });
+});
+
+// ─── GET /api/v1/admin/founder-overview ─────────────────────────────────────
+
+describe("GET /api/v1/admin/founder-overview", () => {
+  it("counts the stored subscriptions on a new instance", async () => {
+    reads.subscriptions = proSubscriptionSlowly;
+    const res = await founderOverview();
+    expect(res.status).toBe(200);
+    const data = (await res.json()).data;
+    expect(data.mrr.current).toBe(79);
+    expect(data.planMix.professional).toBe(1);
+  });
+
+  it("answers 503 when the subscriptions cannot be read, not $0 of revenue", async () => {
+    reads.subscriptions = fails;
+    await expectRetryLater(await founderOverview());
   });
 });

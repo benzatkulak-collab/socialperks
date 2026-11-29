@@ -243,6 +243,11 @@ export const POST = withTiming(async (req: NextRequest) => {
       return err("MISSING_RETURN_URL", "returnUrl is required", 400);
     }
 
+    // The portal opens for the business's stored Stripe customer, which a new
+    // instance knows only once the subscriptions are read. Without this a cold
+    // instance made up a customer id and Stripe refused it. If the read
+    // failed: retry.
+    if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
     const customerId = getOrCreateCustomerId(businessId);
 
     // Real Stripe when configured
