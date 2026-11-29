@@ -13,7 +13,6 @@ type State = "draft" | "active" | "paused" | "ended" | "expired";
 
 interface Campaign {
   id: string;
-  campaignId?: string;
   businessId: string;
   name?: string;
   state: State;
@@ -21,11 +20,11 @@ interface Campaign {
   completions: { current: number; max: number | null };
   /** When the campaign was launched, and when it runs out. */
   expiry: { launchedAt: string; expiresAt: string };
+  // No campaign route sends these four; the drawer shows each only when present.
   tier?: string;
   rewardAmount?: number;
   actionId?: string;
   platformId?: string;
-  endedAt?: string;
 }
 
 const STATE_FILTERS: Array<{ value: State | "all"; label: string }> = [
@@ -75,7 +74,7 @@ export default function AdminCampaignsPage() {
           (c) =>
             (c.name ?? "").toLowerCase().includes(s) ||
             c.businessId.toLowerCase().includes(s) ||
-            (c.campaignId ?? c.id).toLowerCase().includes(s)
+            c.id.toLowerCase().includes(s)
         );
       }
       setCampaigns(list);
@@ -92,7 +91,7 @@ export default function AdminCampaignsPage() {
       const res = await apiFetch("/api/v1/admin/campaigns", {
         method: "POST",
         body: JSON.stringify({
-          campaignId: selected.campaignId ?? selected.id,
+          campaignId: selected.id,
           action: act,
           reason,
         }),
@@ -196,13 +195,13 @@ export default function AdminCampaignsPage() {
               )}
               {!loading && campaigns.map((c) => (
                 <tr
-                  key={c.id ?? c.campaignId}
+                  key={c.id}
                   className="border-b border-brand-border/50 hover:bg-brand-surface/30 transition-colors cursor-pointer"
                   onClick={() => setSelected(c)}
                 >
                   <td className="px-4 py-3">
-                    <p className="text-sm text-brand-text truncate">{c.name ?? c.campaignId ?? c.id}</p>
-                    <p className="text-2xs text-brand-muted font-mono truncate">{c.campaignId ?? c.id}</p>
+                    <p className="text-sm text-brand-text truncate">{c.name ?? c.id}</p>
+                    <p className="text-2xs text-brand-muted font-mono truncate">{c.id}</p>
                   </td>
                   <td className="px-4 py-3 text-xs text-brand-dim font-mono">{c.businessId}</td>
                   <td className="px-4 py-3">
@@ -263,9 +262,9 @@ function CampaignDrawer({
         <div className="px-6 py-5 border-b border-brand-border flex items-center justify-between">
           <div className="min-w-0">
             <h2 className="font-heading text-lg text-brand-white italic truncate">
-              {campaign.name ?? campaign.campaignId ?? campaign.id}
+              {campaign.name ?? campaign.id}
             </h2>
-            <p className="text-xs text-brand-muted font-mono truncate">{campaign.campaignId ?? campaign.id}</p>
+            <p className="text-xs text-brand-muted font-mono truncate">{campaign.id}</p>
           </div>
           <button onClick={onClose} className="text-brand-muted hover:text-brand-text text-xl leading-none">×</button>
         </div>
