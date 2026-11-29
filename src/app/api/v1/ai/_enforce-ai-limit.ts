@@ -15,7 +15,7 @@
  */
 
 import { NextResponse } from "next/server";
-import type { AuthUser } from "../_shared";
+import { subscriptionsUnavailable, type AuthUser } from "../_shared";
 import {
   buildPlanLimitError,
   checkAiGenerationLimit,
@@ -26,7 +26,8 @@ import { hydrateSubscriptions } from "@/lib/billing/store";
 
 /**
  * Returns a 403 NextResponse if the caller has hit their AI generation
- * limit for the month, or null if they're under the limit.
+ * limit for the month, a 503 (retry) if their plan could not be read, or
+ * null if they're under the limit.
  *
  * Uses user.businessId when present, falling back to user.id so that
  * users without an attached business (rare) still get rate-limited
@@ -36,7 +37,8 @@ export async function enforceAiLimit(user: AuthUser): Promise<NextResponse | nul
   const businessId = user.businessId ?? user.id;
   // Warm the subscription cache so a paying customer on a cold serverless
   // instance isn't mis-read as "free" and wrongly throttled to the free AI cap.
-  await hydrateSubscriptions();
+  // If the read failed, the plan is not known: retry.
+  if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
   const plan = getBusinessPlan(businessId);
   const check = checkAiGenerationLimit(businessId, plan);
   if (check.allowed) return null;

@@ -262,8 +262,9 @@ export function getOrCreateCustomerId(businessId: string): string {
 // which reads this Map) reports "free" for a paying customer until the next
 // Stripe webhook happens to repopulate the cache — silently downgrading them
 // while Stripe keeps billing. We warm the Map from Postgres once per process.
-// getBusinessPlan stays synchronous; the first read on a cold instance may
-// briefly miss (returns "free") while this runs, then self-corrects.
+// getBusinessPlan stays synchronous, so every caller awaits
+// hydrateSubscriptions() first and, when it resolves false, answers "retry"
+// (serviceUnavailable in src/app/api/v1/_shared.ts) instead of reading the Map.
 
 interface SubscriptionRow {
   stripe_subscription_id: string;
@@ -297,18 +298,37 @@ function rowToSubscription(r: SubscriptionRow): Subscription {
   };
 }
 
-let _hydrationPromise: Promise<void> | null = null;
+let _hydrationPromise: Promise<boolean> | null = null;
+
+/**
+ * After the subscriptions could not be read, how long before they are read
+ * again. Meanwhile hydrateSubscriptions resolves false at once, so a database
+ * that is down is not sent this whole-table read by every request. Routes
+ * answer with Retry-After for the same time.
+ */
+export const SUBSCRIPTIONS_RETRY_AFTER_MS = 5_000;
+let _hydrationFailedAt = Number.NEGATIVE_INFINITY;
 
 /**
  * Load all live subscriptions from Postgres into the in-memory Map. Runs once
- * per process (cached promise). Best-effort: on error we log, clear the cached
- * promise so a later call can retry, and never throw — a DB blip must not block
- * billing reads or checkout.
+ * per process (cached promise). Resolves true once the Map holds them, false
+ * when the read failed. On a failure: capture, clear the cached promise so a
+ * later call reads again (not before SUBSCRIPTIONS_RETRY_AFTER_MS), and never
+ * throw.
+ *
+ * On false the Map holds only what this instance wrote or read itself, so
+ * getBusinessPlan would read a paying business as "free". A caller that
+ * decides by the plan (a plan limit, a paid feature, the billing dashboard,
+ * a checkout's customer, the over-limit sweep) answers "retry" instead.
  */
-export function hydrateSubscriptions(): Promise<void> {
-  if (!usingDb) return Promise.resolve();
+export function hydrateSubscriptions(): Promise<boolean> {
+  if (!usingDb) return Promise.resolve(true);
   if (_hydrationPromise) return _hydrationPromise;
-  _hydrationPromise = (async () => {
+  if (Date.now() - _hydrationFailedAt < SUBSCRIPTIONS_RETRY_AFTER_MS) return Promise.resolve(false);
+  // Start the read on the next microtask, so _hydrationPromise is set before
+  // any of it runs: a query that throws at once is then dropped like any
+  // other failure, not kept for the life of the instance.
+  _hydrationPromise = Promise.resolve().then(async () => {
     try {
       const result = await db.query<SubscriptionRow>(
         `SELECT stripe_subscription_id, business_id, stripe_customer_id, plan,
@@ -322,17 +342,28 @@ export function hydrateSubscriptions(): Promise<void> {
         // Don't clobber a fresher entry a webhook wrote after hydration began.
         if (!subscriptions.has(sub.id)) subscriptions.set(sub.id, sub);
       }
+      return true;
     } catch (e) {
-      console.error(
-        "[billing] subscription hydration failed:",
-        e instanceof Error ? e.message : e,
-      );
-      _hydrationPromise = null;
+      captureError(e, { source: "billing.hydrateSubscriptions" });
+      _hydrationPromise = null; // read again once Retry-After has passed
+      _hydrationFailedAt = Date.now();
+      return false;
     }
-  })();
+  });
   return _hydrationPromise;
 }
 
 // Warm the cache as soon as this module loads on a fresh instance, so it's
 // likely populated before the first billing read happens.
 void hydrateSubscriptions();
+
+/**
+ * Test-only: simulate a serverless cold start — empty the cache and forget
+ * any load, including a failed one (whose Retry-After would otherwise carry
+ * into the next test).
+ */
+export function __resetSubscriptionsForTests(): void {
+  subscriptions.clear();
+  _hydrationPromise = null;
+  _hydrationFailedAt = Number.NEGATIVE_INFINITY;
+}

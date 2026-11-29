@@ -15,6 +15,7 @@ import {
   rateLimit,
   parseBody,
   withTiming,
+  subscriptionsUnavailable,
 } from "../_shared";
 import { withTenant, checkResourceAccess } from "../_tenant";
 import {
@@ -117,8 +118,9 @@ export const POST = withTiming(async (req: NextRequest) => {
 
     // Warm the subscription cache so the customer-reuse loop below finds an
     // existing Stripe customer for a returning business (avoids minting a
-    // duplicate Stripe Customer on every cold-start checkout).
-    await hydrateSubscriptions();
+    // duplicate Stripe Customer on every cold-start checkout). If that read
+    // failed, the business's customer is not known: retry, don't mint one.
+    if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
     const customerId = getOrCreateCustomerId(businessId);
     const planConfig = PLANS[plan];
     const priceId =
@@ -241,6 +243,12 @@ export const POST = withTiming(async (req: NextRequest) => {
       return err("MISSING_RETURN_URL", "returnUrl is required", 400);
     }
 
+    // The portal opens for the business's stored Stripe customer, which a new
+    // instance knows only once the subscriptions are read. Without this a cold
+    // instance made up a customer id for a paying business and Stripe refused
+    // it. If the read failed: retry. (A business with no live subscription,
+    // none or only a canceled one, still gets a made-up id: a known gap.)
+    if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
     const customerId = getOrCreateCustomerId(businessId);
 
     // Real Stripe when configured
@@ -287,8 +295,9 @@ export const POST = withTiming(async (req: NextRequest) => {
 
     // Ensure the in-memory cache is warm before reading it. On a serverless
     // cold start the Map is empty until hydrated from Postgres; without this
-    // await a paying customer's dashboard would briefly report "free".
-    await hydrateSubscriptions();
+    // await a paying customer's dashboard would briefly report "free". If the
+    // read failed, the plan is not known: retry, not "free".
+    if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
 
     // Find active subscription for business
     let activeSub: Subscription | null = null;
@@ -323,8 +332,8 @@ export const POST = withTiming(async (req: NextRequest) => {
 
     // Warm the subscription cache first (mirrors get_subscription) so a paying
     // customer's dashboard isn't shown "free" limits on a cold serverless
-    // instance before hydration races in.
-    await hydrateSubscriptions();
+    // instance before hydration races in. If the read failed: retry.
+    if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
     // Lazy import to keep getUsageSummary out of the critical path of
     // create_checkout/create_portal which don't need it.
     const { getUsageSummary, getBusinessPlan, getPlanLimits } = await import(

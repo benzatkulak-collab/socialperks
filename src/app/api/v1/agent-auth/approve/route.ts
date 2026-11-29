@@ -20,7 +20,7 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, requireAuth, requireCsrf, rateLimit, parseBody, withTiming, apiKeysUnavailable } from "../../_shared";
+import { ok, err, requireAuth, requireCsrf, rateLimit, parseBody, withTiming, apiKeysUnavailable, subscriptionsUnavailable } from "../../_shared";
 import { createApiKey } from "@/lib/auth/api-keys";
 import {
   createAuthorizationCode,
@@ -70,8 +70,9 @@ export const POST = withTiming(async (req: NextRequest) => {
   // SAME paid "API access" entitlement enforced on POST /api/v1/api-keys. Without
   // this, a free-tier owner could bypass that gate entirely by going through
   // agent-auth/approve -> token. Hydrate first so a paying customer on a cold
-  // serverless instance isn't mis-read as free and wrongly blocked.
-  await hydrateSubscriptions();
+  // serverless instance isn't mis-read as free and wrongly blocked. If the read
+  // failed, the plan is not known: retry.
+  if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
   if (!checkFeatureAccess(getBusinessPlan(user.businessId), "api")) {
     return err(
       "PLAN_LIMIT_EXCEEDED",

@@ -7,7 +7,7 @@
  */
 
 import type { NextRequest, NextResponse } from "next/server";
-import { ok, err, getUser, rateLimit, withTiming } from "../_shared";
+import { ok, err, getUser, rateLimit, withTiming, serviceUnavailable, subscriptionsUnavailable } from "../_shared";
 import { emailProvider } from "@/lib/email";
 import {
   getDueEmails,
@@ -22,6 +22,7 @@ import {
 import { db, InMemoryConnection } from "@/lib/db/connection";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { getBusinessPlan } from "@/lib/billing/enforcement";
+import { hydrateSubscriptions } from "@/lib/billing/store";
 import { isInternalApiKey } from "@/lib/security/internal-key";
 import { createTimeBudget, cronTimeBudgetMs } from "@/lib/cron/time-budget";
 
@@ -65,8 +66,12 @@ function authorize(req: NextRequest): NextResponse | null {
  * Fallback path (no DB / InMemoryConnection): seed data, useful in dev
  * and as a smoke test. Real production deployments will skip this
  * branch entirely once DATABASE_URL is set.
+ *
+ * Returns null when the users query failed. That is not "no accounts", and
+ * never the seed accounts (demo addresses, not anyone who signed up): the
+ * handlers answer "retry" and send nothing.
  */
-async function fetchDripUsers(): Promise<DripUser[]> {
+async function fetchDripUsers(): Promise<DripUser[] | null> {
   const usingDb = !(db instanceof InMemoryConnection);
 
   if (usingDb) {
@@ -92,11 +97,12 @@ async function fetchDripUsers(): Promise<DripUser[]> {
         const role: "business" | "influencer" =
           row.influencer_id ? "influencer" : "business";
 
-        // hasCampaigns + plan derive from in-process state. These are
-        // best-effort: if the campaign manager or subscription cache is
-        // cold for a given business, hasCampaigns reports false and the
-        // user falls into the "didn't launch yet" branch — which is
-        // exactly the user we most want to email anyway.
+        // hasCampaigns + plan derive from in-process state. The plan is read
+        // first by both handlers (hydrateSubscriptions), so a paying business
+        // is not sent the day-14 upgrade email. hasCampaigns is not: the drip
+        // does not load the business's campaigns, so on a new instance a
+        // business that has launched reads as having none and can be sent the
+        // day-3 "launch your first campaign" email. A known gap.
         const businessId = row.business_id ?? "";
         const campaignCount = businessId
           ? campaignManager.listByBusiness(businessId).length
@@ -119,9 +125,8 @@ async function fetchDripUsers(): Promise<DripUser[]> {
       }
       return users;
     } catch (e) {
-      // If the query fails we'd rather fail-soft to seed than 500 the
-      // drip endpoint. Log loudly so the operator notices.
-      console.error("[drip] DB query failed, falling back to seed:", e);
+      console.error("[drip] users query failed:", e);
+      return null;
     }
   }
 
@@ -173,6 +178,11 @@ async function fetchDripUsers(): Promise<DripUser[]> {
   return users;
 }
 
+const accountsUnavailable = () =>
+  serviceUnavailable("Accounts cannot be read right now; no drip email was sent. Retry shortly.");
+const sendsUnavailable = () =>
+  serviceUnavailable("The drip emails already sent cannot be read right now; none was sent. Retry shortly.");
+
 /** The caller's remaining budget, if it sent one, capped at our own default. */
 function requestBudgetMs(req: NextRequest): number {
   const fallback = cronTimeBudgetMs();
@@ -195,11 +205,16 @@ export const POST = withTiming(async (req: NextRequest) => {
   const denied = authorize(req);
   if (denied) return denied;
 
+  // The day-14 upgrade email goes only to a business not on a paid plan, so
+  // read the plans first. If that read failed, send nothing: retry.
+  if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
   const users = await fetchDripUsers();
+  if (users === null) return accountsUnavailable();
   // Cold-start: load already-sent steps from Postgres so a fresh serverless
   // instance doesn't re-blast the whole onboarding sequence (the in-memory
-  // sent-state Map is empty on every cold start).
-  await hydrateDripState();
+  // sent-state Map is empty on every cold start). If that read failed, every
+  // step would look unsent: send nothing.
+  if (!(await hydrateDripState())) return sendsUnavailable();
   const dueEmails = getDueEmails(users);
 
   let attempted = 0;
@@ -253,7 +268,12 @@ export const GET = withTiming(async (req: NextRequest) => {
   const denied = authorize(req);
   if (denied) return denied;
 
+  // Pending counts apply the day-14 step's plan condition: read the plans first.
+  if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
   const users = await fetchDripUsers();
+  if (users === null) return accountsUnavailable();
+  // Sent counts read the recorded sends, which a new instance has not loaded.
+  if (!(await hydrateDripState())) return sendsUnavailable();
 
   // Count users at each stage for each sequence
   const businessUsers = users.filter((u) => u.role === "business");

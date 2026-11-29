@@ -18,7 +18,7 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err } from "../../_shared";
+import { ok, err, serviceUnavailable } from "../../_shared";
 import { db, InMemoryConnection } from "@/lib/db/connection";
 import { logger } from "@/lib/logging";
 import { constantTimeEqual } from "@/lib/security/order-by";
@@ -42,6 +42,10 @@ export async function GET(req: NextRequest) {
   let archived = 0;
   let nearCapacity = 0;
   let pausedOverLimit = 0;
+  // Steps whose query failed. A failed step did not find zero, it did not run:
+  // the other steps still run, then the sweep answers 503 naming these, so the
+  // scheduled run fails visibly instead of reporting "0 archived, 0 paused".
+  const notRun: string[] = [];
 
   // 1. Archive: terminal campaigns untouched for >30 days → state="archived".
   //    "archived" is a cron-only terminal marker beyond the CampaignState enum
@@ -60,6 +64,7 @@ export async function GET(req: NextRequest) {
     archived = result.rowCount;
   } catch (e) {
     logger.error("campaign-sweeps archive failed", { error: e instanceof Error ? e.message : String(e) });
+    notRun.push("archive");
   }
 
   // 2. Near-capacity detection: active campaigns at >=85% of cap and within 14
@@ -82,6 +87,7 @@ export async function GET(req: NextRequest) {
     nearCapacity = Number(result.rows[0]?.count ?? 0);
   } catch (e) {
     logger.error("campaign-sweeps near-capacity scan failed", { error: e instanceof Error ? e.message : String(e) });
+    notRun.push("near-capacity count");
   }
 
   // 3. Auto-pause over plan limit: a business should have no more ACTIVE
@@ -92,50 +98,71 @@ export async function GET(req: NextRequest) {
   //    resolved via the billing/subscription store (warmed from
   //    business_subscriptions), NOT a `businesses` JOIN — the seeded businesses
   //    table is keyed by uuid while real businesses/campaigns use TEXT ids.
-  try {
-    // Warm the in-memory subscription cache from Postgres; getBusinessPlan reads
-    // it synchronously and would otherwise report "free" for everyone on a cold
-    // cron lambda, wrongly pausing paid customers' campaigns.
-    await hydrateSubscriptions();
-
-    const actives = await db.query<{ id: string; business_id: string }>(
-      `SELECT id, business_id
-       FROM launched_campaign_state
-       WHERE state = 'active'
-       ORDER BY business_id, launched_at DESC`,
-    );
-
-    // Group campaign ids per business, newest-first (matches ORDER BY above).
-    const byBusiness = new Map<string, string[]>();
-    for (const row of actives.rows) {
-      const ids = byBusiness.get(row.business_id);
-      if (ids) ids.push(row.id);
-      else byBusiness.set(row.business_id, [row.id]);
+  //
+  //    Warm the in-memory subscription cache from Postgres first; getBusinessPlan
+  //    reads it synchronously and would otherwise report "free" for everyone on
+  //    a cold cron lambda, wrongly pausing paid customers' campaigns. If that
+  //    read failed, no plan is known: pause nothing.
+  if (!(await hydrateSubscriptions())) {
+    logger.error("campaign-sweeps over-limit pause skipped: subscriptions could not be read");
+    notRun.push("over-limit pause (subscriptions could not be read)");
+  } else {
+    try {
+      pausedOverLimit = await pauseOverLimit();
+    } catch (e) {
+      logger.error("campaign-sweeps over-limit pause failed", { error: e instanceof Error ? e.message : String(e) });
+      notRun.push("over-limit pause");
     }
-
-    // Keep the newest `maxCampaigns`; everything older is over the cap.
-    const toPause: string[] = [];
-    for (const [businessId, ids] of byBusiness) {
-      const max = getPlanLimits(getBusinessPlan(businessId)).maxCampaigns;
-      if (Number.isFinite(max) && ids.length > max) {
-        toPause.push(...ids.slice(max));
-      }
-    }
-
-    if (toPause.length > 0) {
-      const result = await db.query<{ id: string }>(
-        `UPDATE launched_campaign_state
-         SET state = 'paused', updated_at = NOW()
-         WHERE id = ANY($1::text[])
-           AND state = 'active'
-         RETURNING id`,
-        [toPause],
-      );
-      pausedOverLimit = result.rowCount;
-    }
-  } catch (e) {
-    logger.error("campaign-sweeps over-limit pause failed", { error: e instanceof Error ? e.message : String(e) });
   }
 
+  if (notRun.length > 0) {
+    return serviceUnavailable(
+      `Not run: ${notRun.join("; ")}. Archived ${archived}, near capacity ${nearCapacity}, paused over limit ${pausedOverLimit}. Retry shortly.`,
+    );
+  }
   return ok({ ran: true, archived, nearCapacity, pausedOverLimit });
+}
+
+/**
+ * Pause each business's active campaigns beyond its plan's maxCampaigns,
+ * keeping the newest. Returns how many were paused. Throws when a query
+ * fails. The caller has read the subscriptions first (hydrateSubscriptions).
+ */
+async function pauseOverLimit(): Promise<number> {
+  const actives = await db.query<{ id: string; business_id: string }>(
+    `SELECT id, business_id
+     FROM launched_campaign_state
+     WHERE state = 'active'
+     ORDER BY business_id, launched_at DESC`,
+  );
+
+  // Group campaign ids per business, newest-first (matches ORDER BY above).
+  const byBusiness = new Map<string, string[]>();
+  for (const row of actives.rows) {
+    const ids = byBusiness.get(row.business_id);
+    if (ids) ids.push(row.id);
+    else byBusiness.set(row.business_id, [row.id]);
+  }
+
+  // Keep the newest `maxCampaigns`; everything older is over the cap.
+  const toPause: string[] = [];
+  for (const [businessId, ids] of byBusiness) {
+    const max = getPlanLimits(getBusinessPlan(businessId)).maxCampaigns;
+    if (Number.isFinite(max) && ids.length > max) {
+      toPause.push(...ids.slice(max));
+    }
+  }
+
+  if (toPause.length > 0) {
+    const result = await db.query<{ id: string }>(
+      `UPDATE launched_campaign_state
+       SET state = 'paused', updated_at = NOW()
+       WHERE id = ANY($1::text[])
+         AND state = 'active'
+       RETURNING id`,
+      [toPause],
+    );
+    return result.rowCount;
+  }
+  return 0;
 }

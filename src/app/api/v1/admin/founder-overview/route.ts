@@ -18,8 +18,10 @@
  * Data sources:
  *   - users table when available (else falls back to count from
  *     campaignManager.listAll() business set as a coarse approximation)
- *   - subscriptions Map from billing/store (in-memory; rehydrated by
- *     Stripe webhooks)
+ *   - subscriptions Map from billing/store (in-memory; read from
+ *     business_subscriptions by hydrateSubscriptions before anything counts
+ *     it, and 503 if that read failed, so revenue is never reported as $0
+ *     because it could not be read)
  *   - campaignManager.listAll() for campaign + completion stats
  *
  * Strict admin-only. Logs `admin.founder_overview_read` on success
@@ -27,10 +29,10 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, requireAuth, rateLimit, withTiming } from "../../_shared";
+import { ok, err, requireAuth, rateLimit, withTiming, subscriptionsUnavailable } from "../../_shared";
 import { audit } from "@/lib/audit-log";
 import { db, InMemoryConnection } from "@/lib/db/connection";
-import { subscriptions, PLANS } from "@/lib/billing/store";
+import { subscriptions, PLANS, hydrateSubscriptions } from "@/lib/billing/store";
 import { campaignManager } from "@/lib/campaign-state-machine";
 
 const usingDb = !(db instanceof InMemoryConnection);
@@ -264,6 +266,7 @@ export const GET = withTiming(async (req: NextRequest) => {
     return err("FORBIDDEN", "Admin role required", 403);
   }
 
+  if (!(await hydrateSubscriptions())) return subscriptionsUnavailable();
   const signups = await getSignupCounts();
   const planMix = getPlanMix(signups.total);
   const mrr = getMrr();
