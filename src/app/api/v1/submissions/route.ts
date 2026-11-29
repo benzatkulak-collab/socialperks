@@ -225,6 +225,8 @@ export const POST = withTiming(async (req: NextRequest) => {
   if (!result.success) {
     return err(result.error!.code, result.error!.message, 400);
   }
+  // Answer only once the proof's row is written (see SubmissionResult.saved).
+  await result.saved;
 
   // Fire-and-forget: run URL verification in the background.
   // The response is returned immediately — the check result is stored

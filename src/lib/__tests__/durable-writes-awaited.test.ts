@@ -1,6 +1,7 @@
 /**
- * The writes that make an account change, a month's usage and an audit entry
- * durable are awaited (or returned to a caller that awaits them).
+ * The writes that make an account change, a month's usage, an audit entry
+ * and a new submission durable are awaited (or handed to a caller that
+ * awaits them).
  *
  * Each instance keeps its own in-memory copy; Postgres is what every other
  * instance and every cold start reads. On Netlify a function can be frozen
@@ -79,6 +80,13 @@ const WRITES: Write[] = [
   },
   { what: "an AI generation's usage (recordAiGeneration)", call: /(?<![\w.])recordAiGeneration\(/, atLeast: 3 },
   { what: "an AI generation's usage (recordAiUse)", call: /(?<![\w.])recordAiUse\(/, atLeast: 4 },
+  {
+    what: "a submission's row (persistSubmission)",
+    call: /(?<![\w.])persistSubmission\(/,
+    atLeast: 4,
+    // createSubmission hands its write to the route as `saved`; expireStaleSubmissions collects its writes into one.
+    alsoWaited: /(?:\bconst saved =|\bwrites\.push\()$/,
+  },
   { what: "an audit_log row (persistAuditEntry)", call: /(?<![\w.])persistAuditEntry\(/, atLeast: 2 },
   {
     what: "an audit_log row (audit)",
@@ -104,5 +112,18 @@ describe("durable writes", () => {
 
     expect(notWaited).toEqual([]);
     expect(all.length).toBeGreaterThanOrEqual(w.atLeast);
+  });
+
+  it("a route that creates a submission awaits its saved before answering", () => {
+    const routes = calls(/(?<![\w.])createSubmission\(/)
+      .filter(({ file }) => file.startsWith("app/"))
+      .map(({ file }) => file);
+    const notWaited = [...new Set(routes)].filter(
+      (file) => !/\bawait\s+result\.saved\b/.test(readFileSync(path.join(SRC, file), "utf8")),
+    );
+
+    expect(notWaited).toEqual([]);
+    // The signed-in and the public submission routes.
+    expect(new Set(routes).size).toBeGreaterThanOrEqual(2);
   });
 });
