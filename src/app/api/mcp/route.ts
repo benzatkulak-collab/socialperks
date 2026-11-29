@@ -266,8 +266,8 @@ const TOOLS: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        actionId: { type: "string", description: "Action ID (e.g. ig_post, google_review)" },
-        platformId: { type: "string", description: "Platform ID (e.g. instagram, google)" },
+        actionId: { type: "string", description: "Action ID (e.g. ig_st, go_rv)" },
+        platformId: { type: "string", description: "Platform ID (e.g. ig, go)" },
         businessType: { type: "string", description: "Business type modifier (default: general)" },
       },
     },

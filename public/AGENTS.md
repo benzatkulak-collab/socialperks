@@ -156,8 +156,8 @@ const sp = new SocialPerks({
   apiKey: process.env.SOCIAL_PERKS_API_KEY,
 });
 
-const pricing = await sp.pricing.estimate({ actionId: "ig_post" });
-const actions = await sp.actions.list({ platformId: "instagram" });
+const pricing = await sp.pricing.estimate({ actionId: "ig_st" });
+const actions = await sp.actions.list({ platformId: "ig" });
 ```
 
 Source: [`packages/sdk`](./packages/sdk).

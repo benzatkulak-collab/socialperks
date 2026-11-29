@@ -20,16 +20,27 @@ const sp = new SocialPerks({
 });
 
 // Public endpoints — no auth needed
-const pricing = await sp.pricing.estimate({ actionId: "ig_post" });
-const actions = await sp.actions.list({ platformId: "instagram", maxEffort: 3 });
+const pricing = await sp.pricing.estimate({ actionId: "ig_st" });
+const actions = await sp.actions.list({ platformId: "ig", maxEffort: 3 });
 
-// Authenticated
-const campaigns = await sp.campaigns.list({ status: "active" });
-const created = await sp.campaigns.create({
-  actionId: "google_review",
-  platformId: "google",
-  rewardType: "pct",
-  rewardValue: 10,
+// Authenticated (an API key belongs to one business)
+const { campaigns } = await sp.campaigns.list({ status: "active" });
+const { campaign } = await sp.campaigns.create({
+  businessId: "biz_...", // your business
+  name: "Story tag for 15% off",
+  actions: ["ig_st"], // action ids from sp.actions.list()
+  discountValue: 15,
+  discountType: "pct",
+});
+
+// File a customer's proof. With an API key, customerEmail names the
+// customer: the submission and its perk are theirs.
+const { submission } = await sp.submissions.create({
+  campaignId: campaign.id,
+  actionId: "ig_st",
+  proofUrl: "https://example.com/proof.png",
+  proofType: "screenshot",
+  customerEmail: "customer@example.com",
 });
 ```
 
