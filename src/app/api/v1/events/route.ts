@@ -21,16 +21,26 @@
  * Answers: 200 and the stream; 204 No Content when this server streams
  * nothing (REALTIME_EVENTS, see src/lib/realtime/switch.ts) or the caller may
  * receive no events (204 also tells an EventSource to stop reconnecting);
- * 401 not signed in; 503 with Retry-After when an API key could not be
- * checked yet (the database did not answer in time); 403 asking for another
- * business's events.
+ * 401 not signed in; 503 with Retry-After when an API key or session token
+ * could not be checked yet (the database did not answer in time, or this
+ * instance's sessions have not loaded); 403 asking for another business's
+ * events.
  *
  * Does NOT use withTiming — sets up a ReadableStream directly.
  */
 
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
-import { authenticate, err, getQuery, unauthenticated, waitForApiKeys, type Authenticated } from "../_shared";
+import {
+  authenticate,
+  err,
+  getQuery,
+  unauthenticated,
+  waitForCredentials,
+  waitForSessionToken,
+  sessionNotCheckedYet,
+  type Authenticated,
+} from "../_shared";
 import { verifyJWT, sessionStore } from "@/lib/auth";
 import { eventPublisher } from "@/lib/realtime/publisher";
 import { realtimeEventsEnabled } from "@/lib/realtime/switch";
@@ -88,16 +98,20 @@ async function decide(req: NextRequest): Promise<Decision> {
   const token = q.get("token");
   const requestedBusinessId = q.get("businessId");
 
-  // A `?token=` is a JWT or session token, never an API key; a key in the
-  // headers waits for this instance's key store to load (and if it still
-  // cannot be checked, unauthenticated() below answers 503).
-  if (!token) await waitForApiKeys(req);
+  // A `?token=` is a JWT or session token, never an API key. A session
+  // token waits for this instance's sessions to load, and a key or session
+  // token in the headers for its keys or sessions; if one still cannot be
+  // checked, the answer is 503, not 401.
+  if (token) await waitForSessionToken(token);
+  else await waitForCredentials(req);
 
   const caller = token ? authenticateToken(token) : authenticate(req);
   if (!caller) {
     return {
       stream: false,
-      response: token ? err("INVALID_TOKEN", "Invalid or expired token", 401) : unauthenticated(req),
+      response: token
+        ? (sessionNotCheckedYet(token) ?? err("INVALID_TOKEN", "Invalid or expired token", 401))
+        : unauthenticated(req),
     };
   }
   const { user } = caller;

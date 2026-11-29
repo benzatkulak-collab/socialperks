@@ -25,13 +25,14 @@ import {
   rateLimit,
   parseBody,
   withTiming,
+  serviceUnavailable,
 } from "../../_shared";
 import { validateId, validateString, validateEnum } from "@/lib/security/validate";
 import { createSubmission, hydrateSubmissions } from "@/lib/submissions";
 import { customerByEmail } from "@/lib/submissions/customer";
 import type { ProofType } from "@/lib/types";
 import { campaignManager } from "@/lib/campaign-state-machine";
-import { loadLifecycle } from "@/lib/campaign-state-machine/persist";
+import { loadLifecycleChecked, type CampaignRead } from "@/lib/campaign-state-machine/persist";
 import { findAction } from "@/lib/platforms";
 
 /**
@@ -41,17 +42,14 @@ import { findAction } from "@/lib/platforms";
  * that rendered the page) `getState` returned undefined and a live campaign
  * 404'd at the exact moment a customer submitted proof. Mirrors page.tsx.
  */
-async function resolveCampaign(campaignId: string) {
+async function resolveCampaign(campaignId: string): Promise<CampaignRead> {
   let lifecycle = campaignManager.getState(campaignId);
   if (!lifecycle) lifecycle = campaignManager.rehydrate(campaignId) ?? undefined;
-  if (!lifecycle) {
-    const fromDb = await loadLifecycle(campaignId);
-    if (fromDb) {
-      campaignManager.register(fromDb);
-      lifecycle = fromDb;
-    }
-  }
-  return lifecycle ?? null;
+  if (lifecycle) return { ok: true, lifecycle };
+  // A read that failed is not "no such campaign" (see the caller).
+  const read = await loadLifecycleChecked(campaignId);
+  if (read.ok && read.lifecycle) campaignManager.register(read.lifecycle);
+  return read;
 }
 
 export const POST = withTiming(async (req: NextRequest) => {
@@ -86,7 +84,11 @@ export const POST = withTiming(async (req: NextRequest) => {
   // 5. Campaign must exist and be active. Stops submissions to ended /
   //    paused campaigns that would otherwise accumulate noise. Uses the durable
   //    lookup (DB fallback) so a cold lambda doesn't 404 a live campaign.
-  const lifecycle = await resolveCampaign(cv.data);
+  //    A read that failed gets 503 with Retry-After: the campaign may well be
+  //    live, and the customer's form can try again.
+  const read = await resolveCampaign(cv.data);
+  if (!read.ok) return serviceUnavailable("The campaign cannot be read right now. Retry shortly.");
+  const lifecycle = read.lifecycle;
   if (!lifecycle) return err("CAMPAIGN_NOT_FOUND", "Campaign not found", 404);
   if (lifecycle.state !== "active") {
     return err(
@@ -125,8 +127,11 @@ export const POST = withTiming(async (req: NextRequest) => {
   //    the same email roll up, including ones an API key files for them.
   //    Cold-start: load the stored submissions first, so the one-per-action
   //    duplicate check sees them. Only the server says which API key filed a
-  //    submission, so a filedBy in the request is dropped.
-  await hydrateSubmissions();
+  //    submission, so a filedBy in the request is dropped. Without the stored
+  //    submissions the check cannot rule a duplicate out: retry.
+  if (!(await hydrateSubmissions())) {
+    return serviceUnavailable("Submissions cannot be read right now. Retry shortly.");
+  }
   const metadata: Record<string, unknown> = { ...(body.metadata ?? {}) };
   delete metadata.filedBy;
   const result = createSubmission(

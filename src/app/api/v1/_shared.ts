@@ -8,7 +8,14 @@
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { checkRateLimit, rateLimitHeaders, type RateLimitTier } from "@/lib/security/rate-limiter";
-import { verifyJWT, sessionStore } from "@/lib/auth";
+import {
+  verifyJWT,
+  sessionStore,
+  sessionsLoaded,
+  sessionNotYetCheckable,
+  isSessionToken,
+  SESSIONS_RETRY_AFTER_MS,
+} from "@/lib/auth";
 import {
   verifyApiKey,
   parseApiKey,
@@ -66,6 +73,19 @@ export function err(
     { success: false, error: { code, message } },
     { status, headers: buildResponseHeaders(extra) }
   );
+}
+
+/** How long a caller told to retry should wait first, in seconds (Retry-After). */
+export const RETRY_AFTER_SECONDS = 5;
+
+/**
+ * 503 with Retry-After: something the answer depends on could not be read
+ * (the database failed or did not answer). Nothing was refused, so the caller
+ * should retry. A read that failed is never answered as "not found", "not
+ * yours", or a list that leaves out what could not be read.
+ */
+export function serviceUnavailable(message: string, extra?: Record<string, string>): NextResponse {
+  return err("SERVICE_UNAVAILABLE", message, 503, { ...extra, "Retry-After": String(RETRY_AFTER_SECONDS) });
 }
 
 // ─── Auth Helper ─────────────────────────────────────────────────────────────
@@ -195,9 +215,10 @@ export function authenticate(req: NextRequest, keyNeeds: KeyPermission = "write"
  *
  * This check is synchronous and reads only the rows this instance holds, and
  * a key may have been made, or revoked, on another instance. So a request
- * carrying a key first has it read from the database (waitForApiKeys), and
- * unauthenticated() answers 503 rather than 401 for a key that still could
- * not be checked.
+ * carrying a key first has it read from the database (waitForCredentials,
+ * through waitForApiKeys), and unauthenticated() answers 503 rather than 401
+ * for a key that still could not be checked. Session tokens get the same
+ * treatment for this instance's session load.
  */
 function tryApiKey(plaintext: string, method: string, keyNeeds: KeyPermission): Authenticated | null {
   const record = verifyApiKey(plaintext);
@@ -265,7 +286,15 @@ function apiKeysOn(req: NextRequest): string[] {
   return keys;
 }
 
-/** The longest a request waits for its keys to be read from the database. */
+/** The session token a request carries as `Authorization: Bearer <token>`, if any. */
+function sessionTokenOn(req: NextRequest): string | null {
+  const authHeader = req.headers.get("authorization");
+  if (!authHeader?.startsWith("Bearer ")) return null;
+  const token = authHeader.slice(7);
+  return isSessionToken(token) ? token : null;
+}
+
+/** The longest a request waits for its keys to be read, or this instance's sessions to load. */
 const API_KEY_WAIT_MS = 3_000;
 
 /** What `work` resolves to, or `fallback` if it has not within `ms`. */
@@ -299,8 +328,8 @@ export function apiKeysUnavailable(message: string): NextResponse {
  * not wait and reads nothing.
  *
  * It only waits: the route then runs as usual, and if it refuses the caller
- * while a key could not be checked, unauthenticated() answers 503 rather
- * than 401. A route that never needed the key is unaffected.
+ * while the credential could not be checked, unauthenticated() answers 503
+ * rather than 401. A route that never needed the credential is unaffected.
  *
  * withTiming calls this for every route it wraps. A handler that is not
  * wrapped calls it itself before it reads the caller.
@@ -309,6 +338,47 @@ export async function waitForApiKeys(req: NextRequest): Promise<void> {
   const keys = apiKeysOn(req).filter((k) => parseApiKey(k));
   if (keys.length === 0) return;
   await within(API_KEY_WAIT_MS, Promise.all(keys.map((k) => loadApiKey(k))).then(() => undefined), undefined);
+}
+
+/**
+ * What every route waits for before it reads the caller: the request's API
+ * keys (waitForApiKeys), and, for a session token (`Authorization: Bearer
+ * <token>` from sign-in), this instance's session load, API_KEY_WAIT_MS at
+ * most. getUser checks sessions synchronously against the ones this instance
+ * has loaded, so without this a session request that reached a new instance
+ * first was refused 401 as if the token were invalid. A request with
+ * neither waits for nothing. withTiming calls this for every route it wraps;
+ * a handler that is not wrapped calls it itself before it reads the caller.
+ */
+export async function waitForCredentials(req: NextRequest): Promise<void> {
+  await Promise.all([
+    waitForApiKeys(req),
+    sessionTokenOn(req) ? within(API_KEY_WAIT_MS, sessionsLoaded(), false) : undefined,
+  ]);
+}
+
+/**
+ * For a session token a route reads from somewhere other than the
+ * Authorization header (the sign-in route's body, the realtime stream's
+ * `?token=`): wait, as waitForCredentials does, for this instance's sessions
+ * to load.
+ */
+export async function waitForSessionToken(token: string | null | undefined): Promise<void> {
+  if (token && isSessionToken(token)) await within(API_KEY_WAIT_MS, sessionsLoaded(), false);
+}
+
+/**
+ * 503 with Retry-After for a session token this instance could not check yet
+ * (its sessions have not loaded); null for any other token, or none.
+ */
+export function sessionNotCheckedYet(token: string | null | undefined): NextResponse | null {
+  if (!token || !sessionNotYetCheckable(token)) return null;
+  return err(
+    "SERVICE_UNAVAILABLE",
+    "Sessions cannot be checked right now. Retry shortly; the token was not rejected.",
+    503,
+    { "Retry-After": String(Math.ceil(SESSIONS_RETRY_AFTER_MS / 1000)) },
+  );
 }
 
 /**
@@ -325,16 +395,19 @@ export async function requireBusinessApiKeys(businessId: string): Promise<NextRe
 
 /**
  * The response for a request getUser could not authenticate: 503 when it
- * carried a well-formed API key this instance could not check yet (the
- * database did not answer in time, or too many unknown keys were looked up;
- * the key may be valid, and an agent told 401 would throw it away), 403 when
- * it carried a valid API key without the permission the request needs
- * (`keyNeeds`, as passed to getUser), else 401.
+ * carried a well-formed API key, or session token, this instance could not
+ * check yet (for a key: the database did not answer in time, or too many
+ * unknown keys were looked up; for a session token: this instance's
+ * sessions have not loaded; the credential may be valid, and a caller told
+ * 401 would throw it away), 403 when it carried a valid API key without the
+ * permission the request needs (`keyNeeds`, as passed to getUser), else 401.
  */
 export function unauthenticated(req: NextRequest, keyNeeds: KeyPermission = "write"): NextResponse {
   if (apiKeysOn(req).some((k) => apiKeyNotYetCheckable(k))) {
     return apiKeysUnavailable("API keys cannot be checked right now. Retry shortly; the key was not rejected.");
   }
+  const sessionUnchecked = sessionNotCheckedYet(sessionTokenOn(req));
+  if (sessionUnchecked) return sessionUnchecked;
   if (keyLacksPermission(req, keyNeeds)) {
     if (keyNeeds === "review") {
       return err(
@@ -482,7 +555,7 @@ export function withTiming(handler: Handler): Handler {
 
     metrics.increment(METRIC.API_REQUEST, 1, { path, method: req.method });
 
-    await waitForApiKeys(req);
+    await waitForCredentials(req);
     const res = await handler(req, ctx);
     const durationMs = performance.now() - start;
     res.headers.set("X-Response-Time", `${durationMs.toFixed(1)}ms`);

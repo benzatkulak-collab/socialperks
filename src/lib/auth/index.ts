@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { captureError } from "@/lib/monitoring";
 
 // ══════════════════════════════════════════════════════════════════════════════
 // Social Perks — Custom Auth System
@@ -55,15 +56,26 @@ interface Session {
  *
  * On cold start, the cache is empty. The first request from a user
  * with an existing valid JWT cookie will succeed via JWT verification
- * (no session needed); only legacy session-token-only callers see a
- * brief auth gap until hydration completes.
+ * (no session needed). A session token (sign-in's `token`, sent back as
+ * `Authorization: Bearer <token>`) can only be checked once the stored
+ * sessions have loaded: a request that carries one waits for the load
+ * (waitForCredentials in src/app/api/v1/_shared.ts), and if it still cannot
+ * be checked, the route answers 503 with Retry-After rather than 401
+ * (sessionNotYetCheckable).
  *
- * The hydrate-on-boot pattern triggers at module load; it's
- * fire-and-forget because making auth async would require changing
- * every route handler.
+ * The load starts at module load, so reads stay synchronous; a failed load
+ * is tried again (ensureSessionsLoaded).
  */
 class SessionStore {
   private sessions = new Map<string, Session>();
+  /**
+   * Session tokens this instance signed out, or dropped as expired, with when.
+   * A load from Postgres can read a session before its sign-out deletes the
+   * row; this keeps that copy out, and tells such a token apart from one not
+   * yet loaded. At most MAX_ENDED_SESSIONS, oldest dropped first, and none
+   * older than a session can live (pruneExpired).
+   */
+  private ended = new Map<string, number>();
   private readonly maxAge = 7 * 24 * 60 * 60 * 1000; // 7 days
   private createCounter = 0;
 
@@ -88,23 +100,56 @@ class SessionStore {
     if (!session) return null;
     if (Date.now() > session.expiresAt) {
       this.sessions.delete(token);
+      this.end(token);
       void destroySessionInDb(token);
       return null;
     }
     return session;
   }
 
+  /**
+   * Sign a session out. True when this instance held it.
+   *
+   * The stored row is deleted whether or not this instance holds the session:
+   * on a new instance it may be stored but not loaded yet. Only a well-formed
+   * session token can have a row, so anything else (the access JWT a
+   * browser's sign-out sends, or junk) touches neither the database nor this
+   * store, and a token already signed out here is not deleted again.
+   */
   destroy(token: string): boolean {
     const removed = this.sessions.delete(token);
-    if (removed) void destroySessionInDb(token);
+    if (removed || (isSessionToken(token) && !this.ended.has(token))) {
+      this.end(token);
+      void destroySessionInDb(token);
+    }
     return removed;
   }
 
-  /** Hydrate the cache from Postgres on cold start. Best-effort. */
+  /** Remember a session token as ended here, within MAX_ENDED_SESSIONS. */
+  private end(token: string): void {
+    this.ended.delete(token);
+    this.ended.set(token, Date.now());
+    if (this.ended.size > MAX_ENDED_SESSIONS) {
+      const oldest = this.ended.keys().next().value;
+      if (oldest !== undefined) this.ended.delete(oldest);
+    }
+  }
+
+  /**
+   * Hydrate the cache from Postgres on cold start. A session this instance
+   * already holds, or ended, is kept as it is: that copy is at least as new as
+   * the row, which may have been read before a sign-out here.
+   */
   hydrate(rows: Array<Session>): void {
     for (const s of rows) {
+      if (this.sessions.has(s.token) || this.ended.has(s.token)) continue;
       if (Date.now() < s.expiresAt) this.sessions.set(s.token, s);
     }
+  }
+
+  /** True when this instance holds the session or ended it, so can answer for it without a load. */
+  knows(token: string): boolean {
+    return this.sessions.has(token) || this.ended.has(token);
   }
 
   /** Remove all expired sessions from the store. */
@@ -117,6 +162,10 @@ class SessionStore {
         pruned += 1;
       }
     }
+    // A token ended longer ago than a session lives has no row a load could return.
+    for (const [token, endedAt] of this.ended) {
+      if (now - endedAt > this.maxAge) this.ended.delete(token);
+    }
     if (pruned > 0) {
       console.warn(`[SessionStore] Pruned ${pruned} expired session(s). Active: ${this.sessions.size}`);
     }
@@ -125,6 +174,9 @@ class SessionStore {
 }
 
 export const sessionStore = new SessionStore();
+
+/** The most signed-out or expired session tokens an instance remembers. */
+export const MAX_ENDED_SESSIONS = 10_000;
 
 // ─── Postgres write-through ─────────────────────────────────────────────────
 
@@ -153,9 +205,14 @@ async function destroySessionInDb(token: string): Promise<void> {
   }
 }
 
-async function hydrateSessionsFromDb(): Promise<void> {
+/**
+ * Load every unexpired session from Postgres into the cache. True once the
+ * cache holds them (always, with no database configured); false if the query
+ * failed.
+ */
+async function hydrateSessionsFromDb(): Promise<boolean> {
   const { db, InMemoryConnection } = await import("@/lib/db/connection");
-  if (db instanceof InMemoryConnection) return;
+  if (db instanceof InMemoryConnection) return true;
   try {
     const result = await db.query<{
       token: string; user_id: string; user_role: Session["userRole"];
@@ -174,13 +231,86 @@ async function hydrateSessionsFromDb(): Promise<void> {
         expiresAt: new Date(r.expires_at).getTime(),
       }))
     );
+    return true;
   } catch (e) {
     console.error("[sessions] hydrate failed:", e instanceof Error ? e.message : e);
+    captureError(e, { source: "sessions.hydrate" });
+    return false;
   }
 }
 
-// Eager hydration at module load. Async — does not block first request.
-void hydrateSessionsFromDb();
+/**
+ * After a failed session load, how long before another may start. A request
+ * refused meanwhile is told to retry after the same time (Retry-After).
+ */
+export const SESSIONS_RETRY_AFTER_MS = 5_000;
+
+/**
+ * A load that has not answered by then counts as failed: the database
+ * connection has a connect timeout but no statement timeout, so a query can
+ * hang. Without this, that instance would hold every session request.
+ */
+const SESSIONS_LOAD_TIMEOUT_MS = 10_000;
+
+// True once the cache holds every unexpired stored session.
+let sessionsAreLoaded = false;
+// The load in progress, or the one that succeeded. A failed load is dropped,
+// and the next starts no sooner than SESSIONS_RETRY_AFTER_MS later, so a
+// database that is down is not queried again by every session request.
+let sessionsLoad: Promise<boolean> | null = null;
+let lastSessionsLoadFailedAt = Number.NEGATIVE_INFINITY;
+
+function hydrateSessionsWithinTimeout(): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gaveUp = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), SESSIONS_LOAD_TIMEOUT_MS);
+    // Never keep a process alive just to give up on a load.
+    (timer as { unref?: () => void }).unref?.();
+  });
+  return Promise.race([hydrateSessionsFromDb(), gaveUp]).finally(() => clearTimeout(timer));
+}
+
+function ensureSessionsLoaded(): Promise<boolean> {
+  if (sessionsLoad) return sessionsLoad;
+  if (Date.now() - lastSessionsLoadFailedAt < SESSIONS_RETRY_AFTER_MS) return Promise.resolve(false);
+  sessionsLoad = hydrateSessionsWithinTimeout().then((loaded) => {
+    if (loaded) {
+      sessionsAreLoaded = true;
+    } else {
+      lastSessionsLoadFailedAt = Date.now();
+      sessionsLoad = null;
+    }
+    return loaded;
+  });
+  return sessionsLoad;
+}
+// Start loading at module load, so sessions are usually in memory before the
+// first session request arrives.
+void ensureSessionsLoaded();
+
+/**
+ * Wait until this instance's cache holds every stored session. Resolves false
+ * if that load failed (or failed within the last SESSIONS_RETRY_AFTER_MS); a
+ * later call tries again.
+ */
+export function sessionsLoaded(): Promise<boolean> {
+  return ensureSessionsLoaded();
+}
+
+/** A session token is 64 lowercase hex characters (generateSessionToken). */
+export function isSessionToken(token: string): boolean {
+  return /^[0-9a-f]{64}$/.test(token);
+}
+
+/**
+ * True when this session token cannot be checked yet: it is well-formed, this
+ * instance neither holds it nor ended it, and the stored sessions have not
+ * loaded. It may well be valid, so a request refused for want of it should be
+ * told to retry, not that it is invalid.
+ */
+export function sessionNotYetCheckable(token: string): boolean {
+  return !sessionsAreLoaded && isSessionToken(token) && !sessionStore.knows(token);
+}
 export type { Session };
 
 // ─── JWT Utilities ─────────────────────────────────────────────────────────

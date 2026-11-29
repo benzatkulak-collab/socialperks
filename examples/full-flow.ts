@@ -155,6 +155,8 @@ interface McpResult {
     cost: { type: "free" } | { type: "plan"; resource: string; consumedPerCall: number } | { type: "cash"; minCents: number; maxCents: number; description: string };
     rateLimit: { limit: number | null; remaining: number | null; resetAt: string | null } | null;
     downstreamStatus: number | null;
+    /** Seconds the API asked us to wait before retrying (with a 503), or null. */
+    retryAfterSeconds: number | null;
   };
 }
 

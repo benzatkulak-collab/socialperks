@@ -16,12 +16,13 @@ import {
   getQuery,
   paginate,
   withTiming,
+  serviceUnavailable,
 } from "../_shared";
 import { withTenant, checkResourceAccess } from "../_tenant";
 import { recordUsage } from "@/lib/multi-tenant/isolation";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import type { CampaignState, CampaignLifecycle } from "@/lib/campaign-state-machine";
-import { persistLifecycle, ensureBusinessCampaignsLoaded, ensureCampaignLoaded } from "@/lib/campaign-state-machine/persist";
+import { persistLifecycle, ensureBusinessCampaignsLoaded, ensureCampaignLoadedChecked } from "@/lib/campaign-state-machine/persist";
 import { validateId, validateString, validateNumber, validateEnum } from "@/lib/security/validate";
 import { requireOwnership } from "@/lib/security/owner";
 import { eventPublisher } from "@/lib/realtime/publisher";
@@ -36,6 +37,9 @@ import {
   buildPlanLimitError,
 } from "@/lib/billing/enforcement";
 import { hydrateSubscriptions } from "@/lib/billing/store";
+
+/** A campaign read failed: retry, rather than "not found" or a list without the stored ones. */
+const campaignsUnavailable = () => serviceUnavailable("Campaigns cannot be read right now. Retry shortly.");
 
 // ─── GET ────────────────────────────────────────────────────────────────────
 
@@ -81,7 +85,7 @@ export const GET = withTiming(async (req: NextRequest) => {
 
     // Cold-start: load this business's durable campaigns into the manager so a
     // returning owner doesn't see an empty dashboard after a redeploy.
-    await ensureBusinessCampaignsLoaded(v.data);
+    if (!(await ensureBusinessCampaignsLoaded(v.data))) return campaignsUnavailable();
     campaigns = campaignManager.listByBusiness(v.data);
 
     // Further narrow by state if provided
@@ -92,7 +96,7 @@ export const GET = withTiming(async (req: NextRequest) => {
     }
   } else if (tenantBusinessId) {
     // Authenticated user with no explicit businessId filter: scope to own tenant
-    await ensureBusinessCampaignsLoaded(tenantBusinessId);
+    if (!(await ensureBusinessCampaignsLoaded(tenantBusinessId))) return campaignsUnavailable();
     campaigns = campaignManager.listByBusiness(tenantBusinessId);
 
     if (stateParam) {
@@ -147,7 +151,7 @@ async function listActiveForNonOwner(
   if (businessId) {
     const v = validateId(businessId);
     if (!v.success) return err("INVALID_BUSINESS_ID", v.error, 400);
-    await ensureBusinessCampaignsLoaded(v.data);
+    if (!(await ensureBusinessCampaignsLoaded(v.data))) return campaignsUnavailable();
     campaigns = campaignManager.listByBusiness(v.data).filter((c) => c.state === "active");
   } else {
     const read = await loadActiveLifecycles();
@@ -335,8 +339,9 @@ export const POST = withTiming(async (req: NextRequest) => {
   // 400 with the bad field, rather than the misleading "upgrade your plan".
   // Cold-start: hydrate durable campaigns first so the limit counts the
   // business's real active campaigns (else a fresh lambda counts 0 and lets a
-  // capped business over-create — or hides their real campaigns).
-  await ensureBusinessCampaignsLoaded(bv.data);
+  // capped business over-create — or hides their real campaigns). If that read
+  // failed, the limit cannot be checked: retry.
+  if (!(await ensureBusinessCampaignsLoaded(bv.data))) return campaignsUnavailable();
   // Cold-start: warm the subscription cache so a paying customer isn't read as
   // "free" (and rejected at the free-tier campaign limit) right after a deploy.
   await hydrateSubscriptions();
@@ -486,7 +491,10 @@ export const PUT = withTiming(async (req: NextRequest) => {
 
   // Look up the campaign (cold-start: load from durable storage if the
   // manager's in-memory Map was wiped by a redeploy).
-  const lifecycle = await ensureCampaignLoaded(cv.data);
+  // A read that failed is not "no such campaign": retry.
+  const read = await ensureCampaignLoadedChecked(cv.data);
+  if (!read.ok) return campaignsUnavailable();
+  const lifecycle = read.lifecycle;
   if (!lifecycle) {
     return err("CAMPAIGN_NOT_FOUND", `Campaign ${cv.data} not found`, 404);
   }
