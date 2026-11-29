@@ -250,9 +250,11 @@ const usageLoadFailedAt = new Map<string, number>();
 
 /**
  * Read this month's stored usage for a business from Postgres and merge it
- * into this instance's counter (Math.max, so nothing this instance already
- * counted is lost). Runs once per (business, month) per process; concurrent
- * callers share the in-flight read.
+ * into this instance's counter with Math.max: the stored count already holds
+ * this instance's earlier increments, which it wrote through. (An increment
+ * made while the read is in flight can be lost from this instance's count,
+ * not from the stored one.) Runs once per (business, month) per process;
+ * concurrent callers share the in-flight read.
  *
  * Resolves true once the counter holds the stored usage (or there is no
  * database), false when the read failed. A failed read is not kept, and is
@@ -270,7 +272,10 @@ export function ensureUsageLoaded(businessId: string): Promise<boolean> {
   if (existing) return existing;
   const failedAt = usageLoadFailedAt.get(key);
   if (failedAt !== undefined && Date.now() - failedAt < USAGE_RETRY_AFTER_MS) return Promise.resolve(false);
-  const load = (async () => {
+  // Start the read on the next microtask, so the load is in usageLoads before
+  // any of it runs: a query that throws at once is then dropped like any
+  // other failure, not kept as this month's answer.
+  const load = Promise.resolve().then(async () => {
     try {
       const result = await db.query<{ ai_generations: number; completions: number }>(
         `SELECT ai_generations, completions FROM monthly_usage
@@ -290,7 +295,7 @@ export function ensureUsageLoaded(businessId: string): Promise<boolean> {
       captureError(e, { source: "billing.ensureUsageLoaded", businessId });
       return false;
     }
-  })();
+  });
   usageLoads.set(key, load);
   return load;
 }

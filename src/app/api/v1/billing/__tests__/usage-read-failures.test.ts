@@ -284,4 +284,53 @@ describe("after a failed read of the usage", () => {
     afterRetryAfter();
     await expectPlanLimit(await generate());
   });
+
+  it("reads it again after a read that threw at once, rather than keeping that failure", async () => {
+    // A database client can throw before it returns a promise. That failure
+    // must be dropped like any other, not kept as this month's answer.
+    dbQuery.mockImplementation((sql: string) => {
+      if (/from monthly_usage/i.test(sql)) throw new Error("connection is closed");
+      return fakeQuery(sql);
+    });
+    await expectRetryLater(await generate());
+
+    dbQuery.mockImplementation(fakeQuery);
+    reads.usage = storedUsage({ ai_generations: FREE_AI, completions: 0 });
+    afterRetryAfter();
+    await expectPlanLimit(await generate());
+  });
+});
+
+// ─── One read per business per month ────────────────────────────────────────
+
+describe("the usage read", () => {
+  it("is shared by requests that arrive together, and kept for the rest of the month", async () => {
+    reads.usage = storedUsage({ ai_generations: 1, completions: 0 });
+    const [a, b] = await Promise.all([enforce(), enforce()]);
+    expect(a).toBeNull();
+    expect(b).toBeNull();
+    expect(await enforce()).toBeNull();
+    expect(usageReads()).toBe(1);
+  });
+
+  it("keeps what this instance counted while the read was in flight", async () => {
+    reads.usage = storedUsage({ ai_generations: 0, completions: 0 });
+    const { ensureUsageLoaded, recordAiGeneration, checkAiGenerationLimit } = await import("@/lib/billing/enforcement");
+    const loading = ensureUsageLoaded(BIZ);
+    recordAiGeneration(BIZ);
+    expect(await loading).toBe(true);
+    expect(checkAiGenerationLimit(BIZ, "free").current).toBe(1);
+  });
+
+  it("is made again for a new month", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 10, 30, 12));
+    reads.usage = storedUsage({ ai_generations: 0, completions: 0 });
+    expect(await enforce()).toBeNull();
+
+    vi.setSystemTime(new Date(2026, 11, 1, 12));
+    reads.usage = storedUsage({ ai_generations: FREE_AI, completions: 0 });
+    await expectPlanLimit((await enforce()) as Response);
+    expect(usageReads()).toBe(2);
+  });
 });
