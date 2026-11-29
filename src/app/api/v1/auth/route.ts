@@ -18,6 +18,7 @@ import {
   withTiming,
   sessionNotCheckedYet,
   waitForSessionToken,
+  serviceUnavailable,
 } from "../_shared";
 import { metrics, METRIC } from "@/lib/reliability/metrics";
 import {
@@ -55,6 +56,13 @@ const RESET_TOKEN_EXPIRY_MS = 60 * 60 * 1000; // 1 hour
 // Seeding is delegated to lib/auth/user-store.ts so the admin API can
 // share the same in-memory user records.
 const ensureSeeded = ensureUsersSeeded;
+
+/**
+ * Sign-in's answer when the new session's row could not be written. Its token
+ * is not handed out: no other instance could check it (src/lib/auth). Nothing
+ * was refused, and signing in again is safe.
+ */
+const sessionNotSaved = () => serviceUnavailable("Signing in could not be completed right now. Retry shortly.");
 
 // ─── Cookie Helper ──────────────────────────────────────────────────────────
 
@@ -398,6 +406,8 @@ export const POST = withTiming(async (req: NextRequest) => {
       // DB is briefly unavailable — the in-memory record still works.
       await putUser(record);
 
+      // The session's row is written while the rest of sign-up runs; its token
+      // is handed out only once it is (below).
       const session = sessionStore.create(userId, userRole, sanitizedEmail, businessId);
       const { tokens, headers } = buildCookieHeaders(userId, userRole, sanitizedEmail, businessId);
 
@@ -464,12 +474,15 @@ export const POST = withTiming(async (req: NextRequest) => {
         }
       }
 
+      const sessionSaved = await session.saved;
       return ok(
         {
           user: { id: userId, email: sanitizedEmail, name: sanitizedName, role: userRole, businessId },
-          token: session.token,
+          // The account exists either way, so sign-up still succeeds; without a
+          // saved session there is no session token, and signing in gives one.
+          token: sessionSaved ? session.token : null,
           accessToken: tokens.accessToken,
-          expiresAt: new Date(session.expiresAt).toISOString(),
+          expiresAt: sessionSaved ? new Date(session.expiresAt).toISOString() : null,
         },
         201,
         headers
@@ -504,6 +517,7 @@ export const POST = withTiming(async (req: NextRequest) => {
           if (valid) {
             metrics.increment(METRIC.AUTH_SUCCESS, 1, { method: "password" });
             const session = sessionStore.create(storedUser.id, storedUser.role, storedUser.email, storedUser.businessId);
+            if (!(await session.saved)) return sessionNotSaved();
             const { tokens, headers } = buildCookieHeaders(storedUser.id, storedUser.role, storedUser.email, storedUser.businessId);
             return ok(
               {
@@ -543,6 +557,7 @@ export const POST = withTiming(async (req: NextRequest) => {
         if (biz) {
           const role = biz.size === "enterprise" ? "enterprise" : "business";
           const session = sessionStore.create(biz.id, role as "business" | "influencer" | "enterprise", biz.email, biz.id);
+          if (!(await session.saved)) return sessionNotSaved();
           const { tokens, headers } = buildCookieHeaders(biz.id, role, biz.email, biz.id);
           return ok(
             {
@@ -561,6 +576,7 @@ export const POST = withTiming(async (req: NextRequest) => {
         const inf = seed.influencers.find((i) => i.email === email && i.pin === pin);
         if (inf) {
           const session = sessionStore.create(inf.id, "influencer", inf.email, null);
+          if (!(await session.saved)) return sessionNotSaved();
           const { tokens, headers } = buildCookieHeaders(inf.id, "influencer", inf.email, null);
           return ok(
             {
@@ -592,11 +608,24 @@ export const POST = withTiming(async (req: NextRequest) => {
       const authHeader = req.headers.get("authorization");
       const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
       const cookieToken = req.cookies.get("sp-access-token")?.value ?? null;
-      const token = bearer ?? cookieToken ?? body.token ?? null;
+      const bodyToken = typeof body.token === "string" ? body.token : null;
+      // Every token the request names is signed out, not only the first: a
+      // client may send its access JWT (header or cookie) and the session
+      // token in the body, and the session token must not outlive it.
+      const tokens = [...new Set([bearer, cookieToken, bodyToken].filter((t): t is string => !!t))];
 
       // Even without a token we still clear cookies — the user wanted out.
-      const sessionDestroyed = token ? sessionStore.destroy(token) : false;
-      return ok({ loggedOut: true, sessionDestroyed }, 200, clearCookieHeaders());
+      // A session token's row is deleted before the answer says so: until it
+      // is, other instances may still let the token in.
+      const results = await Promise.all(tokens.map((t) => sessionStore.destroy(t)));
+      const signedOut = { ended: results.some((r) => r.ended), recorded: results.every((r) => r.recorded) };
+      if (!signedOut.recorded) {
+        return serviceUnavailable(
+          "Signed out here, but the session could not be ended everywhere yet. Sign out again shortly.",
+          clearCookieHeaders(),
+        );
+      }
+      return ok({ loggedOut: true, sessionDestroyed: signedOut.ended }, 200, clearCookieHeaders());
     }
 
     // ── Refresh ────────────────────────────────────────────────────────────

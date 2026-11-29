@@ -19,7 +19,9 @@ All authenticated endpoints accept one of:
 - **JWT cookie**: `sp-access-token` httpOnly cookie (set automatically on login)
 - **API key**: `x-api-key: sp_live_...`, or `Authorization: Bearer sp_live_...` (for programmatic access)
 
-A request whose API key or session token cannot be checked yet (the server could not reach its database in time, or, for a session token, is still loading its sessions) gets `503 SERVICE_UNAVAILABLE` with `Retry-After`. Retry after that many seconds: the key or token was not rejected.
+A request whose API key or session token cannot be checked yet (the server could not reach its database in time) gets `503 SERVICE_UNAVAILABLE` with `Retry-After`. Retry after that many seconds: the key or token was not rejected.
+
+A session token lasts 7 days. It works on every server from the moment sign-in returns it, and once it is signed out (`action: "logout"`) it is refused everywhere within 30 seconds. A realtime stream (`GET /api/v1/events`) already open with it stays open until the stream ends, 15 minutes at most.
 
 Rate limit tiers:
 | Tier | Requests | Window | Used by |
@@ -74,7 +76,7 @@ With a good access token it answers and sets no cookies. Without one, it renews 
   "role": "business"
 }
 ```
-Returns: user object, session token, JWT cookies. `role` options: `business`, `influencer`, `enterprise`.
+Returns: user object, session token, JWT cookies. `role` options: `business`, `influencer`, `enterprise`. If the account was made but its session could not be saved, `token` is `null`: sign in for one.
 
 #### `action: "login"`
 ```json
@@ -88,12 +90,13 @@ Legacy PIN login (backwards compat):
 ```json
 { "action": "login", "email": "yoga@demo.com", "pin": "1234" }
 ```
+Returns: user object, session token, JWT cookies. If the session could not be saved, the answer is `503 SERVICE_UNAVAILABLE` with `Retry-After`, with no token and no cookies; signing in again is safe.
 
 #### `action: "logout"`
 ```json
 { "action": "logout", "token": "..." }
 ```
-Or send `Authorization: Bearer <token>` header. Clears the auth cookies whether or not a token is sent. Never rate-limited.
+Or send `Authorization: Bearer <token>` header. Every token the request carries (header, cookie, body) is signed out. Clears the auth cookies whether or not a token is sent. Never rate-limited. `sessionDestroyed` is true when a session token was ended. If the session could not be ended in the database, the answer is `503 SERVICE_UNAVAILABLE` with `Retry-After` (the cookies are still cleared): until it is, other servers may still accept the token, so sign out again.
 
 #### `action: "refresh"`
 Uses `sp-refresh-token` cookie. Returns new access token + cookies.
