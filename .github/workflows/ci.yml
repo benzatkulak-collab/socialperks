@@ -66,6 +66,22 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # A real Postgres for the tests that must run real SQL
+    # (src/lib/auth/__tests__/api-keys-postgres.test.ts); each makes and drops
+    # a database of its own on it. Every other test uses no database.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: socialperks
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -81,6 +97,8 @@ jobs:
 
       - name: Run tests with coverage
         run: npm run test:coverage
+        env:
+          TEST_DATABASE_URL: postgres://ci:ci@127.0.0.1:5432/socialperks
 
       - name: Upload coverage report
         if: always()

@@ -274,11 +274,11 @@ export const SCHEMA = {
   api_keys: {
     columns: {
       id: { type: "uuid", nullable: false, default: "gen_random_uuid()" },
-      business_id: {
-        type: "uuid",
-        nullable: true,
-        references: { table: "businesses", column: "id", onDelete: "CASCADE" },
-      },
+      // The app's business id (biz_<user id>), which is not a uuid, and has no
+      // row in businesses. As a uuid with a foreign key it refused every key;
+      // an existing database is changed by changeApiKeysBusinessIdToText
+      // (migrate.ts).
+      business_id: { type: "text", nullable: true },
       agent_name: { type: "varchar(255)", nullable: false },
       key_hash: { type: "varchar(255)", nullable: false },
       key_prefix: { type: "varchar(50)", nullable: false },

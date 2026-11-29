@@ -18,7 +18,7 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, requireAuth, rateLimit, getQuery, withTiming, requireApiKeysLoaded } from "../_shared";
+import { ok, err, requireAuth, rateLimit, getQuery, withTiming, requireBusinessApiKeys } from "../_shared";
 import {
   getBusinessAgentActivity,
   getSingleAgentActivity,
@@ -47,9 +47,9 @@ export const GET = withTiming(async (req: NextRequest) => {
     return err("NO_BUSINESS", "Your account is not associated with a business.", 400);
   }
 
-  // Cold-start: summarize the loaded keys, never an empty cache.
-  const notLoaded = await requireApiKeysLoaded();
-  if (notLoaded) return notLoaded;
+  // From the database, so every key the business has shows, wherever it was made.
+  const notRead = await requireBusinessApiKeys(user.businessId);
+  if (notRead) return notRead;
 
   const params = getQuery(req);
   const keyId = params.get("keyId");
