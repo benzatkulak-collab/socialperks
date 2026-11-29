@@ -21,7 +21,9 @@
  * Answers: 200 and the stream; 204 No Content when this server streams
  * nothing (REALTIME_EVENTS, see src/lib/realtime/switch.ts) or the caller may
  * receive no events (204 also tells an EventSource to stop reconnecting);
- * 401 not signed in; 403 asking for another business's events.
+ * 401 not signed in; 503 with Retry-After when an API key could not be
+ * checked yet (this instance's keys have not loaded); 403 asking for another
+ * business's events.
  *
  * Does NOT use withTiming — sets up a ReadableStream directly.
  */
@@ -87,11 +89,9 @@ async function decide(req: NextRequest): Promise<Decision> {
   const requestedBusinessId = q.get("businessId");
 
   // A `?token=` is a JWT or session token, never an API key; a key in the
-  // headers waits for this instance's key store to load.
-  if (!token) {
-    const keysNotLoaded = await waitForApiKeys(req);
-    if (keysNotLoaded) return { stream: false, response: keysNotLoaded };
-  }
+  // headers waits for this instance's key store to load (and if it still
+  // cannot be checked, unauthenticated() below answers 503).
+  if (!token) await waitForApiKeys(req);
 
   const caller = token ? authenticateToken(token) : authenticate(req);
   if (!caller) {

@@ -12,8 +12,7 @@ import { ok, err, requireAuth, rateLimit, waitForApiKeys } from "../../../_share
 import { totalEarnedCents, recentEarnings } from "@/lib/earnings";
 
 export async function GET(req: NextRequest) {
-  const keysNotLoaded = await waitForApiKeys(req);
-  if (keysNotLoaded) return keysNotLoaded;
+  await waitForApiKeys(req);
 
   const limited = rateLimit(req, "standard");
   if (limited) return limited;

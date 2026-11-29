@@ -21,8 +21,7 @@ import { ensureBusinessCampaignsLoaded } from "@/lib/campaign-state-machine/pers
 import { validateId } from "@/lib/security/validate";
 
 export async function GET(req: NextRequest) {
-  const keysNotLoaded = await waitForApiKeys(req);
-  if (keysNotLoaded) return keysNotLoaded;
+  await waitForApiKeys(req);
 
   const tenantResult = withTenant(req);
   if (tenantResult instanceof NextResponse) return tenantResult;

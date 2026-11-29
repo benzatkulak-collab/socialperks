@@ -12,8 +12,7 @@ import { ok, requireAuth, rateLimit, waitForApiKeys } from "../../_shared";
 import { getOrCreateCode, buildShareUrl } from "@/lib/referrals/codes";
 
 export async function GET(req: NextRequest) {
-  const keysNotLoaded = await waitForApiKeys(req);
-  if (keysNotLoaded) return keysNotLoaded;
+  await waitForApiKeys(req);
 
   const limited = rateLimit(req, "standard");
   if (limited) return limited;

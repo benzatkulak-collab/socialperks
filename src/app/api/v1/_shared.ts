@@ -9,7 +9,13 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { checkRateLimit, rateLimitHeaders, type RateLimitTier } from "@/lib/security/rate-limiter";
 import { verifyJWT, sessionStore } from "@/lib/auth";
-import { verifyApiKey, parseApiKey, apiKeysLoaded } from "@/lib/auth/api-keys";
+import {
+  verifyApiKey,
+  parseApiKey,
+  apiKeysLoaded,
+  apiKeyNotYetCheckable,
+  API_KEYS_RETRY_AFTER_MS,
+} from "@/lib/auth/api-keys";
 import { validateCsrfToken } from "@/lib/security/csrf";
 import { metrics, METRIC } from "@/lib/reliability/metrics";
 import { getClientIp } from "./_client-ip";
@@ -188,7 +194,8 @@ export function authenticate(req: NextRequest): Authenticated | null {
  *
  * Warming is not enough on its own: this check is synchronous, and a request
  * can reach a new instance before the keys have loaded. waitForApiKeys holds
- * a key request until they have.
+ * a key request until they have, and unauthenticated() answers 503 rather
+ * than 401 for a key that still could not be checked.
  */
 function tryApiKey(plaintext: string, method: string): Authenticated | null {
   const record = verifyApiKey(plaintext);
@@ -245,41 +252,70 @@ function apiKeysOn(req: NextRequest): string[] {
   return keys;
 }
 
+/** The longest a request waits for this instance's keys to load. */
+const API_KEY_WAIT_MS = 3_000;
+
+/** Wait at most `ms` for this instance's keys to load. True once they have. */
+async function keysLoadedWithin(ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gaveUp = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([apiKeysLoaded(), gaveUp]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 503 with Retry-After: the keys could not be read, so ask the caller to retry. */
+function keysUnavailable(message: string): NextResponse {
+  return err("SERVICE_UNAVAILABLE", message, 503, {
+    "Retry-After": String(Math.ceil(API_KEYS_RETRY_AFTER_MS / 1000)),
+  });
+}
+
 /**
- * Hold a request that carries an API key until this instance's key store has
- * loaded. getUser checks keys synchronously against that store, which a new
- * instance fills from Postgres in the background, so without this a key
- * request that reached a cold instance first was refused 401 as if the key
- * were invalid. A request without a key does not wait.
+ * Hold a request that carries a well-formed API key until this instance's
+ * keys have loaded, API_KEY_WAIT_MS at most. getUser checks keys
+ * synchronously against that store, which a new instance fills from Postgres
+ * in the background, so without this a key request that reached a cold
+ * instance first was refused 401 as if the key were invalid. A request with
+ * no key, or with one that could never be valid, does not wait.
  *
- * Returns null to go on. If the store could not be loaded (the next key
- * request tries again), a well-formed key it does not hold gets 503 with
- * Retry-After instead of 401: the key may be valid, and an agent told 401
- * would throw it away. A key the store does hold, such as one made on this
- * instance, goes on, and so does a malformed one, to its 401.
+ * It only waits: the route then runs as usual, and if it refuses the caller
+ * while a key could not be checked, unauthenticated() answers 503 rather
+ * than 401. A route that never needed the key is unaffected.
  *
  * withTiming calls this for every route it wraps. A handler that is not
  * wrapped calls it itself before it reads the caller.
  */
-export async function waitForApiKeys(req: NextRequest): Promise<NextResponse | null> {
-  const keys = apiKeysOn(req);
-  if (keys.length === 0) return null;
-  if (await apiKeysLoaded()) return null;
-  if (keys.some((k) => verifyApiKey(k))) return null;
-  if (!keys.some((k) => parseApiKey(k))) return null;
-  return err(
-    "SERVICE_UNAVAILABLE",
-    "API keys cannot be checked right now. Retry shortly; the key was not rejected.",
-    503,
-    { "Retry-After": "5" },
-  );
+export async function waitForApiKeys(req: NextRequest): Promise<void> {
+  if (!apiKeysOn(req).some((k) => parseApiKey(k))) return;
+  await keysLoadedWithin(API_KEY_WAIT_MS);
 }
 
 /**
- * The response for a request getUser could not authenticate: 403 when it
- * carried a read-only API key on a write, else 401.
+ * For a route that reads the key store itself (the dashboard's key list and
+ * revoke, agent activity): wait for this instance's keys to load. Returns the
+ * 503 to answer when they could not be, so the route never shows a partial
+ * list or calls a key it has not loaded "not found"; null to go on.
+ */
+export async function requireApiKeysLoaded(): Promise<NextResponse | null> {
+  if (await keysLoadedWithin(API_KEY_WAIT_MS)) return null;
+  return keysUnavailable("API keys cannot be read right now. Retry shortly.");
+}
+
+/**
+ * The response for a request getUser could not authenticate: 503 when it
+ * carried a well-formed API key this instance could not check yet (its keys
+ * have not loaded; the key may be valid, and an agent told 401 would throw it
+ * away), 403 when it carried a read-only API key on a write, else 401.
  */
 export function unauthenticated(req: NextRequest): NextResponse {
+  if (apiKeysOn(req).some((k) => apiKeyNotYetCheckable(k))) {
+    return keysUnavailable("API keys cannot be checked right now. Retry shortly; the key was not rejected.");
+  }
   if (isReadOnlyKeyOnWrite(req)) {
     return err(
       "API_KEY_READ_ONLY",
@@ -420,7 +456,8 @@ export function withTiming(handler: Handler): Handler {
 
     metrics.increment(METRIC.API_REQUEST, 1, { path, method: req.method });
 
-    const res = (await waitForApiKeys(req)) ?? (await handler(req, ctx));
+    await waitForApiKeys(req);
+    const res = await handler(req, ctx);
     const durationMs = performance.now() - start;
     res.headers.set("X-Response-Time", `${durationMs.toFixed(1)}ms`);
     if (!res.headers.has("X-Request-Id")) {

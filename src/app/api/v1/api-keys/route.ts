@@ -11,7 +11,7 @@
 
 import type { NextRequest } from "next/server";
 import { ok, err, requireAuth,
-  requireCsrf, rateLimit, parseBody, withTiming } from "../_shared";
+  requireCsrf, rateLimit, parseBody, withTiming, requireApiKeysLoaded } from "../_shared";
 import { createApiKey, listApiKeysForBusiness } from "@/lib/auth/api-keys";
 import { getBusinessPlan, checkFeatureAccess } from "@/lib/billing/enforcement";
 import { hydrateSubscriptions } from "@/lib/billing/store";
@@ -38,6 +38,10 @@ export const GET = withTiming(async (req: NextRequest) => {
   if (!user.businessId) {
     return err("NO_BUSINESS", "Account is not associated with a business.", 400);
   }
+
+  // Cold-start: list from the loaded keys, never from an empty cache.
+  const notLoaded = await requireApiKeysLoaded();
+  if (notLoaded) return notLoaded;
 
   const keys = listApiKeysForBusiness(user.businessId).map((k) => ({
     id: k.id,

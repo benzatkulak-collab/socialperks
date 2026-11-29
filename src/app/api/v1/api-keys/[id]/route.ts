@@ -10,7 +10,7 @@
 
 import type { NextRequest } from "next/server";
 import { ok, err, requireAuth,
-  requireCsrf, rateLimit, withTiming } from "../../_shared";
+  requireCsrf, rateLimit, withTiming, requireApiKeysLoaded } from "../../_shared";
 import { revokeApiKey } from "@/lib/auth/api-keys";
 
 export const DELETE = withTiming(
@@ -41,6 +41,11 @@ export const DELETE = withTiming(
     if (!id || typeof id !== "string") {
       return err("VALIDATION_ERROR", "id is required.", 400);
     }
+
+    // Cold-start: a key only in the database is not "not found"; revoke it
+    // from the loaded keys, so a revoke never misses a live key.
+    const notLoaded = await requireApiKeysLoaded();
+    if (notLoaded) return notLoaded;
 
     const ok_ = revokeApiKey({ id, businessId: user.businessId });
     // Same response whether the key existed and was revoked or didn't exist

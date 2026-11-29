@@ -17,8 +17,7 @@ import { PLANS } from "@/lib/billing/store";
 const usingDb = !(db instanceof InMemoryConnection);
 
 export async function GET(req: NextRequest) {
-  const keysNotLoaded = await waitForApiKeys(req);
-  if (keysNotLoaded) return keysNotLoaded;
+  await waitForApiKeys(req);
 
   const limited = rateLimit(req, "standard");
   if (limited) return limited;

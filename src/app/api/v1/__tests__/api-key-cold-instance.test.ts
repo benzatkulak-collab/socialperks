@@ -8,21 +8,30 @@
  * the key were invalid. A load that failed was never tried again, so the
  * instance went on refusing every key it had not made itself.
  *
- * Now a request that carries a key waits for the load, a failed load is tried
- * again by the next key request, and while the keys cannot be loaded a
- * well-formed key the store does not hold gets 503 with Retry-After, never
- * 401, so an agent does not throw away a good key.
+ * Now:
+ *   - a request that carries a well-formed key waits for the load, 3 seconds
+ *     at most; a request with no key, or one that could never be valid, does
+ *     not wait;
+ *   - where a route refuses the caller and a well-formed key could not be
+ *     checked (the keys have not loaded), the answer is 503 with Retry-After,
+ *     never 401, so an agent does not throw away a good key; a route that
+ *     never needed the key answers as it always did;
+ *   - a failed load is tried again once Retry-After has passed;
+ *   - the dashboard's key list, revoke and agent activity wait for the load
+ *     too, and answer 503 rather than an empty list or a false "not found".
  *
  * Only the database is faked. The key store, the auth helpers and the routes
  * are the real ones, loaded fresh for each test the way a new instance loads
  * them. All keys, ids and URLs here are made up.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createHash } from "node:crypto";
 import { NextRequest } from "next/server";
 
-const { dbQuery } = vi.hoisted(() => ({ dbQuery: vi.fn() }));
+const { dbQuery, captureError } = vi.hoisted(() => ({ dbQuery: vi.fn(), captureError: vi.fn() }));
+
+vi.mock("@/lib/monitoring", () => ({ captureError: (...args: unknown[]) => captureError(...args) }));
 
 vi.mock("@/lib/db/connection", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/lib/db/connection")>();
@@ -96,6 +105,15 @@ function request(path: string, headers: Record<string, string>, method = "GET"):
   });
 }
 
+/** The business owner, signed in: an access JWT and a CSRF token from this instance's modules. */
+async function ownerHeaders(): Promise<Record<string, string>> {
+  const { signJWT } = await import("@/lib/auth");
+  const { generateCsrfToken } = await import("@/lib/security/csrf");
+  const sub = "usr_test_cold_owner";
+  const token = signJWT({ sub, role: "business", email: "owner@example.test", businessId: BIZ, type: "access" });
+  return { authorization: `Bearer ${token}`, "x-csrf-token": generateCsrfToken(sub) };
+}
+
 type Call = (headers: Record<string, string>) => Promise<Response>;
 
 /**
@@ -161,6 +179,7 @@ beforeEach(() => {
   // A new instance: every module, the key store included, loads again.
   vi.resetModules();
   dbQuery.mockReset();
+  captureError.mockReset();
 });
 
 describe("a key request on a cold instance", () => {
@@ -206,13 +225,9 @@ describe("a key request on a cold instance", () => {
   it("does not hold up a request that carries no key", async () => {
     database(() => new Promise<KeyRow[]>(() => {})); // the key load never answers
     const call = await webhooks.load();
-    const { signJWT } = await import("@/lib/auth");
-    const owner = signJWT({ sub: "usr_test_cold_owner", role: "business", email: "owner@example.test", businessId: BIZ, type: "access" });
+    const { authorization } = await ownerHeaders();
 
-    const res = await Promise.race([
-      call({ authorization: `Bearer ${owner}` }),
-      pause(2_000).then(() => null),
-    ]);
+    const res = await Promise.race([call({ authorization }), pause(2_000).then(() => null)]);
 
     expect(res?.status).toBe(200);
   });
@@ -242,17 +257,17 @@ describe("a key request when the keys cannot be loaded", () => {
     expect((await res.json()).error.code).toBe("SERVICE_UNAVAILABLE");
   });
 
-  it("loads the keys again on the next key request, and lets the key in", async () => {
-    let databaseUp = false;
+  it("reports the failed load to monitoring, without the key", async () => {
     database(async () => {
-      if (!databaseUp) throw new Error("connection terminated");
-      return [rowFor(KEY, "key_test_cold")];
+      throw new Error("connection terminated");
     });
     const call = await webhooks.load();
 
-    expect((await call({ "x-api-key": KEY })).status).toBe(503);
-    databaseUp = true;
-    expect((await call({ "x-api-key": KEY })).status).toBe(200);
+    await call({ "x-api-key": KEY });
+
+    const reports = captureError.mock.calls.filter(([, context]) => (context as { source?: string })?.source === "api-keys.hydrate");
+    expect(reports.length).toBeGreaterThan(0);
+    expect(JSON.stringify(captureError.mock.calls)).not.toContain(KEY);
   });
 
   it("still lets in a key this instance made itself", async () => {
@@ -268,6 +283,20 @@ describe("a key request when the keys cannot be loaded", () => {
     expect(res.status).toBe(200);
   });
 
+  it("refuses 401, not 503, a key this instance revoked itself", async () => {
+    database(async () => {
+      throw new Error("connection terminated");
+    });
+    const call = await webhooks.load();
+    const { createApiKey, revokeApiKey } = await import("@/lib/auth/api-keys");
+    const made = createApiKey({ businessId: BIZ, agentName: "test agent revoked here", permissions: ["read"] });
+    expect(revokeApiKey({ id: made.record.id, businessId: BIZ })).toBe(true);
+
+    const res = await call({ "x-api-key": made.plaintext });
+
+    expect(res.status).toBe(401);
+  });
+
   it("refuses a malformed key 401, since no load could make it valid", async () => {
     database(async () => {
       throw new Error("connection terminated");
@@ -277,6 +306,86 @@ describe("a key request when the keys cannot be loaded", () => {
     const res = await call({ "x-api-key": "not-a-key" });
 
     expect(res.status).toBe(401);
+  });
+
+  it("does not change the answer of a route that never reads the key", async () => {
+    database(async () => {
+      throw new Error("connection terminated");
+    });
+    const { GET } = await import("../pricing/route");
+
+    const res = await GET(request("/api/v1/pricing?actionId=ig_st", { "x-api-key": KEY }));
+
+    expect(res.status).toBe(200);
+  });
+
+  it("does not refuse a signed-in caller that also sends a key", async () => {
+    database(async () => {
+      throw new Error("connection terminated");
+    });
+    const call = await webhooks.load();
+    const { authorization } = await ownerHeaders();
+
+    const res = await call({ authorization, "x-api-key": UNKNOWN_KEY });
+
+    expect(res.status).toBe(200);
+  });
+});
+
+describe("a request whose key could never be valid", () => {
+  it("does not wait for the keys, whether malformed or not a Social Perks key at all", async () => {
+    database(() => new Promise<KeyRow[]>(() => {})); // the key load never answers
+    const call = await webhooks.load();
+
+    for (const value of ["not-a-key", "an-internal-cron-secret"]) {
+      const res = await Promise.race([call({ "x-api-key": value }), pause(2_000).then(() => null)]);
+      expect(res?.status).toBe(401);
+    }
+  });
+});
+
+describe("a key load that does not answer", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("holds a key request no longer than 3 seconds, then answers 503 to retry", async () => {
+    database(() => new Promise<KeyRow[]>(() => {}));
+    const call = await webhooks.load();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    const pending = call({ "x-api-key": KEY });
+    await vi.advanceTimersByTimeAsync(3_000);
+    const res = await Promise.race([pending, new Promise<null>((resolve) => setImmediate(() => resolve(null)))]);
+
+    expect(res?.status).toBe(503);
+  });
+});
+
+describe("after a failed key load", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("does not query the database again until Retry-After has passed, then loads and lets the key in", async () => {
+    let databaseUp = false;
+    database(async () => {
+      if (!databaseUp) throw new Error("connection terminated");
+      return [rowFor(KEY, "key_test_cold")];
+    });
+    const call = await webhooks.load();
+    const { apiKeysLoaded } = await import("@/lib/auth/api-keys");
+    expect(await apiKeysLoaded()).toBe(false); // the load this instance started has failed
+    const loads = () => dbQuery.mock.calls.filter(([sql]) => /\bfrom api_keys\b/i.test(String(sql))).length;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    databaseUp = true;
+
+    expect((await call({ "x-api-key": KEY })).status).toBe(503);
+    expect(loads()).toBe(1);
+
+    vi.setSystemTime(Date.now() + 5_000);
+    expect((await call({ "x-api-key": KEY })).status).toBe(200);
+    expect(loads()).toBe(2);
   });
 });
 
@@ -299,5 +408,71 @@ describe("a key revoked on this instance while the keys load", () => {
     await pause(); // the load finishes and writes what it read
 
     expect((await call({ "x-api-key": made.plaintext })).status).toBe(401);
+  });
+});
+
+describe("the dashboard's key pages on a cold instance", () => {
+  it("list the business's keys once they have loaded", async () => {
+    const keys = gate();
+    database(async () => {
+      await keys.opened;
+      return [rowFor(KEY, "key_test_cold")];
+    });
+    const { GET } = await import("../api-keys/route");
+
+    const pending = GET(request("/api/v1/api-keys", await ownerHeaders()));
+    await pause();
+    keys.open();
+    const res = await pending;
+
+    expect(res.status).toBe(200);
+    expect((await res.json()).data.keys.map((k: { id: string }) => k.id)).toEqual(["key_test_cold"]);
+  });
+
+  it("answer 503, not an empty list, when the keys cannot be loaded", async () => {
+    database(async () => {
+      throw new Error("connection terminated");
+    });
+    const { GET } = await import("../api-keys/route");
+
+    const res = await GET(request("/api/v1/api-keys", await ownerHeaders()));
+
+    expect(res.status).toBe(503);
+  });
+
+  it("revoke a key this instance has not loaded yet, and the key stops working", async () => {
+    const keys = gate();
+    database(async () => {
+      await keys.opened;
+      return [rowFor(KEY, "key_test_cold")];
+    });
+    const { DELETE } = await import("../api-keys/[id]/route");
+    const call = await webhooks.load();
+
+    const pending = DELETE(request("/api/v1/api-keys/key_test_cold", await ownerHeaders(), "DELETE"), {
+      params: Promise.resolve({ id: "key_test_cold" }),
+    });
+    await pause();
+    keys.open();
+
+    expect((await pending).status).toBe(200);
+    expect((await call({ "x-api-key": KEY })).status).toBe(401);
+  });
+
+  it("show the agent's activity once the keys have loaded", async () => {
+    const keys = gate();
+    database(async () => {
+      await keys.opened;
+      return [rowFor(KEY, "key_test_cold")];
+    });
+    const { GET } = await import("../agent-activity/route");
+
+    const pending = GET(request("/api/v1/agent-activity", await ownerHeaders()));
+    await pause();
+    keys.open();
+    const res = await pending;
+
+    expect(res.status).toBe(200);
+    expect((await res.json()).data.agents.map((a: { apiKeyId: string }) => a.apiKeyId)).toEqual(["key_test_cold"]);
   });
 });
