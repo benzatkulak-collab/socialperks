@@ -68,8 +68,10 @@ export const POST = withTiming(async (req: NextRequest) => {
     return err("MISSING_FIELD", "type is required", 400);
   }
 
-  // Tenant isolation: user can only generate plans for their own business
-  if (user.businessId && body.businessId !== user.businessId) {
+  // Tenant isolation: a plan only for the caller's own business. An account
+  // with no business (influencer, customer, the founder) gets none; nothing
+  // in the app asks without one, so the check fails closed.
+  if (!user.businessId || body.businessId !== user.businessId) {
     return err("FORBIDDEN", "You can only generate plans for your own business", 403);
   }
 
