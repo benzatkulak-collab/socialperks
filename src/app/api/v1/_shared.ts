@@ -9,7 +9,7 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { checkRateLimit, rateLimitHeaders, type RateLimitTier } from "@/lib/security/rate-limiter";
 import { verifyJWT, sessionStore } from "@/lib/auth";
-import { verifyApiKey } from "@/lib/auth/api-keys";
+import { verifyApiKey, parseApiKey, apiKeysLoaded } from "@/lib/auth/api-keys";
 import { validateCsrfToken } from "@/lib/security/csrf";
 import { metrics, METRIC } from "@/lib/reliability/metrics";
 import { getClientIp } from "./_client-ip";
@@ -185,6 +185,10 @@ export function authenticate(req: NextRequest): Authenticated | null {
  * a 401 on a cold instance. This file already imports `@/lib/auth`, which
  * hydrates sessions from the database at module load, so the key store now
  * warms at the same moment. No route runs on the edge runtime.
+ *
+ * Warming is not enough on its own: this check is synchronous, and a request
+ * can reach a new instance before the keys have loaded. waitForApiKeys holds
+ * a key request until they have.
  */
 function tryApiKey(plaintext: string, method: string): Authenticated | null {
   const record = verifyApiKey(plaintext);
@@ -225,15 +229,50 @@ function keyAllowsMethod(permissions: readonly string[], method: string): boolea
  */
 function isReadOnlyKeyOnWrite(req: NextRequest): boolean {
   if (READ_METHODS.has(req.method.toUpperCase())) return false;
-  const authHeader = req.headers.get("authorization");
-  const candidates = [
-    authHeader?.startsWith("Bearer sp_") ? authHeader.slice(7) : null,
-    req.headers.get("x-api-key"),
-  ];
-  return candidates.some((c) => {
-    const record = c ? verifyApiKey(c) : null;
+  return apiKeysOn(req).some((c) => {
+    const record = verifyApiKey(c);
     return !!record && !keyAllowsMethod(record.permissions, req.method);
   });
+}
+
+/** The API keys a request carries: `Authorization: Bearer sp_…` and `x-api-key`. */
+function apiKeysOn(req: NextRequest): string[] {
+  const keys: string[] = [];
+  const authHeader = req.headers.get("authorization");
+  if (authHeader?.startsWith("Bearer sp_")) keys.push(authHeader.slice(7));
+  const header = req.headers.get("x-api-key");
+  if (header) keys.push(header);
+  return keys;
+}
+
+/**
+ * Hold a request that carries an API key until this instance's key store has
+ * loaded. getUser checks keys synchronously against that store, which a new
+ * instance fills from Postgres in the background, so without this a key
+ * request that reached a cold instance first was refused 401 as if the key
+ * were invalid. A request without a key does not wait.
+ *
+ * Returns null to go on. If the store could not be loaded (the next key
+ * request tries again), a well-formed key it does not hold gets 503 with
+ * Retry-After instead of 401: the key may be valid, and an agent told 401
+ * would throw it away. A key the store does hold, such as one made on this
+ * instance, goes on, and so does a malformed one, to its 401.
+ *
+ * withTiming calls this for every route it wraps. A handler that is not
+ * wrapped calls it itself before it reads the caller.
+ */
+export async function waitForApiKeys(req: NextRequest): Promise<NextResponse | null> {
+  const keys = apiKeysOn(req);
+  if (keys.length === 0) return null;
+  if (await apiKeysLoaded()) return null;
+  if (keys.some((k) => verifyApiKey(k))) return null;
+  if (!keys.some((k) => parseApiKey(k))) return null;
+  return err(
+    "SERVICE_UNAVAILABLE",
+    "API keys cannot be checked right now. Retry shortly; the key was not rejected.",
+    503,
+    { "Retry-After": "5" },
+  );
 }
 
 /**
@@ -381,7 +420,7 @@ export function withTiming(handler: Handler): Handler {
 
     metrics.increment(METRIC.API_REQUEST, 1, { path, method: req.method });
 
-    const res = await handler(req, ctx);
+    const res = (await waitForApiKeys(req)) ?? (await handler(req, ctx));
     const durationMs = performance.now() - start;
     res.headers.set("X-Response-Time", `${durationMs.toFixed(1)}ms`);
     if (!res.headers.has("X-Request-Id")) {

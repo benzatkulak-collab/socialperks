@@ -14,13 +14,16 @@
 
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
-import { ok, err, rateLimit, getQuery } from "../../_shared";
+import { ok, err, rateLimit, getQuery, waitForApiKeys } from "../../_shared";
 import { withTenant, checkResourceAccess } from "../../_tenant";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { ensureBusinessCampaignsLoaded } from "@/lib/campaign-state-machine/persist";
 import { validateId } from "@/lib/security/validate";
 
 export async function GET(req: NextRequest) {
+  const keysNotLoaded = await waitForApiKeys(req);
+  if (keysNotLoaded) return keysNotLoaded;
+
   const tenantResult = withTenant(req);
   if (tenantResult instanceof NextResponse) return tenantResult;
   const { tenant } = tenantResult;

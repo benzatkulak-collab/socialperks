@@ -28,7 +28,7 @@
 
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
-import { authenticate, err, getQuery, unauthenticated, type Authenticated } from "../_shared";
+import { authenticate, err, getQuery, unauthenticated, waitForApiKeys, type Authenticated } from "../_shared";
 import { verifyJWT, sessionStore } from "@/lib/auth";
 import { eventPublisher } from "@/lib/realtime/publisher";
 import { realtimeEventsEnabled } from "@/lib/realtime/switch";
@@ -79,12 +79,19 @@ type Decision =
     };
 
 /** Everything GET checks before it opens a stream, for GET and HEAD alike. */
-function decide(req: NextRequest): Decision {
+async function decide(req: NextRequest): Promise<Decision> {
   if (!realtimeEventsEnabled()) return { stream: false, response: noStream() };
 
   const q = getQuery(req);
   const token = q.get("token");
   const requestedBusinessId = q.get("businessId");
+
+  // A `?token=` is a JWT or session token, never an API key; a key in the
+  // headers waits for this instance's key store to load.
+  if (!token) {
+    const keysNotLoaded = await waitForApiKeys(req);
+    if (keysNotLoaded) return { stream: false, response: keysNotLoaded };
+  }
 
   const caller = token ? authenticateToken(token) : authenticate(req);
   if (!caller) {
@@ -118,9 +125,12 @@ function decide(req: NextRequest): Decision {
 // ─── HEAD ───────────────────────────────────────────────────────────────────
 
 export async function HEAD(req: NextRequest): Promise<NextResponse> {
-  const decision = decide(req);
+  const decision = await decide(req);
   const status = decision.stream ? 200 : decision.response.status;
-  return new NextResponse(null, { status, headers: { "Cache-Control": "no-store" } });
+  const headers: Record<string, string> = { "Cache-Control": "no-store" };
+  const retryAfter = decision.stream ? null : decision.response.headers.get("Retry-After");
+  if (retryAfter) headers["Retry-After"] = retryAfter;
+  return new NextResponse(null, { status, headers });
 }
 
 // ─── GET ────────────────────────────────────────────────────────────────────
@@ -135,7 +145,7 @@ export async function HEAD(req: NextRequest): Promise<NextResponse> {
 const MAX_STREAM_MS = 15 * 60 * 1000;
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
-  const decision = decide(req);
+  const decision = await decide(req);
   if (!decision.stream) return decision.response;
   const { caller, effectiveBusinessId, forwards } = decision;
   const { user } = caller;

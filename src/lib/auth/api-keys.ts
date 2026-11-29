@@ -372,15 +372,16 @@ export function revokeApiKey(args: { id: string; businessId: string }): boolean 
 }
 
 /**
- * Asynchronously load ALL active api_keys from Postgres into the in-memory
- * cache. Called once per process at first import. Runs in the background
- * — verifyApiKey calls during the initial hydration window may return
- * null until the cache is warm, which is acceptable because Vercel's
- * instance affinity means most subsequent requests on the same instance
- * will hit a warm cache.
+ * Load ALL active api_keys from Postgres into the in-memory cache. True once
+ * the cache holds them (always, with no database configured); false if the
+ * query failed.
+ *
+ * A row for a key the cache already holds is skipped: this instance made or
+ * changed that key itself, so its copy is at least as new as the row, which
+ * may have been read before a revoke made here.
  */
-async function hydrateFromDb(): Promise<void> {
-  if (!usingDb) return;
+async function hydrateFromDb(): Promise<boolean> {
+  if (!usingDb) return true;
   try {
     const result = await db.query<{
       id: string; business_id: string; agent_name: string; key_hash: string;
@@ -392,6 +393,7 @@ async function hydrateFromDb(): Promise<void> {
        FROM api_keys WHERE active = true`
     );
     for (const r of result.rows) {
+      if (store.get(r.id)) continue;
       store.insert({
         id: r.id,
         businessId: r.business_id,
@@ -406,21 +408,42 @@ async function hydrateFromDb(): Promise<void> {
         expiresAt: r.expires_at ? new Date(r.expires_at) : null,
       });
     }
+    return true;
   } catch (e) {
     console.error("[api-keys] hydrate failed:", e instanceof Error ? e.message : e);
+    return false;
   }
 }
 
-// Trigger hydration on module load. Runs in parallel with first request
-// handling — the cache is empty for the first ~100ms but warms quickly.
-let _hydratePromise: Promise<void> | null = null;
-function ensureHydrated(): Promise<void> {
-  if (!_hydratePromise) _hydratePromise = hydrateFromDb();
+// The load in progress or done. A failed load is dropped, so the next call
+// of ensureHydrated starts another rather than leaving this instance
+// without the database's keys until it is replaced.
+let _hydratePromise: Promise<boolean> | null = null;
+function ensureHydrated(): Promise<boolean> {
+  if (!_hydratePromise) {
+    const attempt = hydrateFromDb();
+    _hydratePromise = attempt;
+    void attempt.then((loaded) => {
+      if (!loaded && _hydratePromise === attempt) _hydratePromise = null;
+    });
+  }
   return _hydratePromise;
 }
-// Eagerly start hydration so the cache is warm by the time the first
-// auth check runs.
+// Start loading when this module loads, so the keys are usually in memory
+// before the first key request arrives.
 void ensureHydrated();
+
+/**
+ * Wait until this instance's cache holds every active key in the database.
+ * Resolves false if that load failed; the next call tries again.
+ *
+ * verifyApiKey stays synchronous and reads only the cache, so on a cold
+ * instance it cannot see a key until this has resolved: a request that
+ * carries a key awaits it first (waitForApiKeys, src/app/api/v1/_shared.ts).
+ */
+export function apiKeysLoaded(): Promise<boolean> {
+  return ensureHydrated();
+}
 
 /** Test helper. Do not call from production code. */
 export function _resetApiKeyStore(): void {
