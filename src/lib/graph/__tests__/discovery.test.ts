@@ -208,7 +208,7 @@ describe("getViralCampaigns", () => {
   });
 
   it("returns campaigns with participants ranked by viral score", () => {
-    const viral = getViralCampaigns();
+    const viral = getViralCampaigns("all");
 
     // c1 has participants (i1, i2), c2 has participant (i1)
     expect(viral.length).toBeGreaterThanOrEqual(1);
@@ -224,19 +224,19 @@ describe("getViralCampaigns", () => {
     // Add a campaign node with no edges at all
     socialGraph.addNode("c-isolated", "campaign", { state: "active", businessId: "b3", completions: 0 });
 
-    const viral = getViralCampaigns();
+    const viral = getViralCampaigns("all");
     const isolated = viral.find((v) => v.campaignId === "c-isolated");
     expect(isolated).toBeUndefined();
   });
 
   it("respects limit parameter", () => {
-    const viral = getViralCampaigns(1);
+    const viral = getViralCampaigns("all", 1);
     expect(viral.length).toBeLessThanOrEqual(1);
   });
 
   it("returns empty array when graph has no campaigns", () => {
     socialGraph.clear();
-    const viral = getViralCampaigns();
+    const viral = getViralCampaigns("all");
     expect(viral).toEqual([]);
   });
 });
@@ -327,7 +327,7 @@ describe("edge cases", () => {
   it("handles empty graph for all discovery functions", () => {
     expect(findSimilarBusinesses("b1")).toEqual([]);
     expect(findOverlappingAudiences("b1")).toEqual([]);
-    expect(getViralCampaigns()).toEqual([]);
+    expect(getViralCampaigns("all")).toEqual([]);
     expect(getInfluencerNetwork("i1")).toEqual({
       influencerId: "i1",
       influenceScore: 0,
@@ -345,7 +345,7 @@ describe("edge cases", () => {
 
     expect(findSimilarBusinesses("b1")).toEqual([]);
     expect(findOverlappingAudiences("b1")).toEqual([]);
-    expect(getViralCampaigns()).toEqual([]);
+    expect(getViralCampaigns("all")).toEqual([]);
 
     const network = getInfluencerNetwork("i1");
     expect(network.influenceScore).toBe(0);

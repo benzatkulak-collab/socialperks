@@ -403,13 +403,22 @@ export function findOverlappingAudiences(
  * Rank campaigns by viral potential using the graph engine's
  * viral potential scoring. Only considers campaigns that have
  * at least one participant edge in the graph.
+ *
+ * `scope` is required so no caller widens it by omission: "all" ranks every
+ * business's campaigns (the founder's view); `{ businessId }` ranks only that
+ * business's.
  */
-export function getViralCampaigns(limit: number = 10): ViralCampaign[] {
+export function getViralCampaigns(
+  scope: "all" | { businessId: string },
+  limit: number = 10
+): ViralCampaign[] {
   const campaignNodes = socialGraph.getNodes("campaign");
 
   const scored: ViralCampaign[] = [];
 
   for (const node of campaignNodes) {
+    // Filter before ranking and limiting, so a business's limit counts its own campaigns.
+    if (scope !== "all" && node.properties.businessId !== scope.businessId) continue;
     const potential = socialGraph.getViralPotential(node.id);
     if (potential.participantCount === 0) continue;
 

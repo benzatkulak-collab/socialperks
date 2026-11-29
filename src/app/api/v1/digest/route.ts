@@ -18,6 +18,15 @@ import { campaignManager } from "@/lib/campaign-state-machine";
 import { buildDigestData, generateDigestHtml } from "@/lib/email/digest";
 import { emailProvider } from "@/lib/email";
 
+/**
+ * The founder: an admin login with no business of its own. An admin login
+ * that belongs to a business counts as that business, as in the events,
+ * review and graph routes.
+ */
+function isFounder(user: { role: string; businessId: string | null }): boolean {
+  return user.role === "admin" && !user.businessId;
+}
+
 // ─── GET — Preview digest for a specific business ──────────────────────────
 
 export const GET = withTiming(async (req: NextRequest) => {
@@ -39,7 +48,7 @@ export const GET = withTiming(async (req: NextRequest) => {
   const bv = validateId(businessId);
   if (!bv.success) return err("INVALID_BUSINESS_ID", bv.error, 400);
 
-  if (user.role !== "admin" && user.businessId !== bv.data) {
+  if (!isFounder(user) && user.businessId !== bv.data) {
     return err("FORBIDDEN", "You can only preview your own business's digest", 403);
   }
 
@@ -66,7 +75,7 @@ export const POST = withTiming(async (req: NextRequest) => {
   // founder only. (The weekly cron calls sendWeeklyDigests directly, not this.)
   const user = requireAuth(req);
   if (user instanceof NextResponse) return user;
-  if (user.role !== "admin") {
+  if (!isFounder(user)) {
     return err("FORBIDDEN", "Only the founder can send digests to every business", 403);
   }
 
