@@ -268,6 +268,7 @@ describe("billing get_usage on a new instance", () => {
 
 describe("after a failed read of the usage", () => {
   it("does not read it again before Retry-After has passed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] }); // both calls inside the 5 s, however slow the run
     reads.usage = fails;
     await generate();
     reads.usage = storedUsage({ ai_generations: 0, completions: 0 });
