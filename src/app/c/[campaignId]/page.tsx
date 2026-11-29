@@ -3,7 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { loadLifecycleChecked } from "@/lib/campaign-state-machine/persist";
-import { createSeedData } from "@/lib/seed";
+import { getCampaignBusiness } from "@/lib/campaign-business";
 import { getUserByBusinessId, ensureUsersSeeded } from "@/lib/auth/user-store";
 import { PLATFORMS, findAction, findPlatform } from "@/lib/platforms";
 import { SubmitForm } from "./submit-form";
@@ -18,43 +18,6 @@ interface PageProps {
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
-
-interface BusinessInfo {
-  name: string;
-  avatar: string;
-  type: string;
-  location: string;
-}
-
-/**
- * Resolve a campaign's business identity for display. Seeded demo businesses
- * live in seed data; real signed-up businesses live in auth_users (keyed by
- * `biz_<userId>`), so we fall back to the user store — otherwise a real
- * business renders as a nameless "Campaign".
- */
-async function getBusinessInfo(businessId: string): Promise<BusinessInfo | null> {
-  const seed = createSeedData();
-  const seeded = seed.businesses.find((b) => b.id === businessId);
-  if (seeded) {
-    return {
-      name: seeded.name,
-      avatar: seeded.avatar ?? "🏪",
-      type: seeded.type ?? "",
-      location: seeded.location ?? "",
-    };
-  }
-  try {
-    // Hydrates the in-memory user map from Postgres on a cold start.
-    await ensureUsersSeeded();
-    const user = getUserByBusinessId(businessId);
-    if (user) {
-      return { name: user.name, avatar: "🏪", type: "", location: "" };
-    }
-  } catch {
-    // fall through to null — page degrades to a generic header
-  }
-  return null;
-}
 
 /**
  * Resolve the per-business referral code for a campaign's owner so the
@@ -120,7 +83,7 @@ export async function generateMetadata({
     };
   }
 
-  const business = await getBusinessInfo(campaign.businessId);
+  const business = await getCampaignBusiness(campaign.businessId);
   const businessName = business?.name ?? "A local business";
 
   // Try to extract campaign name from event store
@@ -167,7 +130,7 @@ export default async function CampaignPage({ params }: PageProps) {
     notFound();
   }
 
-  const business = await getBusinessInfo(campaign.businessId);
+  const business = await getCampaignBusiness(campaign.businessId);
   const isTerminal =
     campaign.state === "ended" || campaign.state === "expired";
 

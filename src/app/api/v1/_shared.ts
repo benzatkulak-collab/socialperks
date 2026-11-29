@@ -19,7 +19,8 @@ import {
 import {
   verifyApiKey,
   parseApiKey,
-  apiKeysLoaded,
+  loadApiKey,
+  loadBusinessApiKeys,
   apiKeyNotYetCheckable,
   API_KEYS_RETRY_AFTER_MS,
 } from "@/lib/auth/api-keys";
@@ -226,20 +227,16 @@ export function authenticate(req: NextRequest, keyNeeds: KeyPermission = "write"
  * Resolve an API key into the caller it stands for, or null if the key is
  * invalid / expired / revoked.
  *
- * The key store is imported statically. It used to be a lazy
- * `require("@/lib/auth/api-keys")`, which had two costs: the `@/` alias does
- * not resolve for a runtime require under vitest, so no route test could
- * authenticate with a key; and the store's database hydration only started
- * on the first key request, so that request always missed the cache and got
- * a 401 on a cold instance. This file already imports `@/lib/auth`, which
- * hydrates sessions from the database at module load, so the key store now
- * warms at the same moment. No route runs on the edge runtime.
+ * The key store is imported statically. A lazy `require("@/lib/auth/api-keys")`
+ * does not resolve the `@/` alias under vitest, so no route test could
+ * authenticate with a key. No route runs on the edge runtime.
  *
- * Warming is not enough on its own: this check is synchronous, and a request
- * can reach a new instance before the keys have loaded. waitForCredentials
- * holds a key request until they have, and unauthenticated() answers 503
- * rather than 401 for a key that still could not be checked. Session tokens
- * get the same treatment.
+ * This check is synchronous and reads only the rows this instance holds, and
+ * a key may have been made, or revoked, on another instance. So a request
+ * carrying a key first has it read from the database (waitForCredentials,
+ * through waitForApiKeys), and unauthenticated() answers 503 rather than 401
+ * for a key that still could not be checked. Session tokens get the same
+ * treatment for this instance's session load.
  */
 function tryApiKey(plaintext: string, method: string, keyNeeds: KeyPermission): Authenticated | null {
   const record = verifyApiKey(plaintext);
@@ -315,41 +312,38 @@ function sessionTokenOn(req: NextRequest): string | null {
   return isSessionToken(token) ? token : null;
 }
 
-/** The longest a request waits for this instance's keys, or sessions, to load. */
+/** The longest a request waits for its keys to be read, or this instance's sessions to load. */
 const API_KEY_WAIT_MS = 3_000;
 
-/** Wait at most `ms` for a load that resolves true once done. True once it has. */
-async function loadedWithin(load: () => Promise<boolean>, ms: number): Promise<boolean> {
+/** What `work` resolves to, or `fallback` if it has not within `ms`. */
+async function within<T>(ms: number, work: Promise<T>, fallback: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const gaveUp = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), ms);
+  const gaveUp = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms);
   });
   try {
-    return await Promise.race([load(), gaveUp]);
+    return await Promise.race([work, gaveUp]);
   } finally {
     clearTimeout(timer);
   }
 }
 
-/** Wait at most `ms` for this instance's keys to load. True once they have. */
-const keysLoadedWithin = (ms: number) => loadedWithin(apiKeysLoaded, ms);
-
-/** 503 with Retry-After: the keys could not be read, so ask the caller to retry. */
-function keysUnavailable(message: string): NextResponse {
+/** 503 with Retry-After: the keys could not be read or written, so ask the caller to retry. */
+export function apiKeysUnavailable(message: string): NextResponse {
   return err("SERVICE_UNAVAILABLE", message, 503, {
     "Retry-After": String(Math.ceil(API_KEYS_RETRY_AFTER_MS / 1000)),
   });
 }
 
 /**
- * Hold a request that carries a well-formed API key, or a session token
- * (`Authorization: Bearer <token>` from sign-in), until this instance has
- * loaded its keys, or its sessions, API_KEY_WAIT_MS at most. getUser checks
- * both synchronously against in-memory stores, which a new instance fills
- * from Postgres in the background, so without this such a request that
- * reached a cold instance first was refused 401 as if the credential were
- * invalid. A request with neither, or with one that could never be valid,
- * does not wait.
+ * Hold a request that carries a well-formed API key until this instance can
+ * check the key, API_KEY_WAIT_MS at most: a key it holds no row for is looked
+ * up in the database, and a row it read API_KEY_RECHECK_MS ago or more is
+ * read again (loadApiKey, src/lib/auth/api-keys.ts). getUser checks keys
+ * synchronously against the rows this instance holds; this is what lets in a
+ * key made on another instance, and refuses within 30 seconds a key revoked
+ * there. A request with no key, or with one that could never be valid, does
+ * not wait and reads nothing.
  *
  * It only waits: the route then runs as usual, and if it refuses the caller
  * while the credential could not be checked, unauthenticated() answers 503
@@ -358,11 +352,27 @@ function keysUnavailable(message: string): NextResponse {
  * withTiming calls this for every route it wraps. A handler that is not
  * wrapped calls it itself before it reads the caller.
  */
+export async function waitForApiKeys(req: NextRequest): Promise<void> {
+  const keys = apiKeysOn(req).filter((k) => parseApiKey(k));
+  if (keys.length === 0) return;
+  await within(API_KEY_WAIT_MS, Promise.all(keys.map((k) => loadApiKey(k))).then(() => undefined), undefined);
+}
+
+/**
+ * What every route waits for before it reads the caller: the request's API
+ * keys (waitForApiKeys), and, for a session token (`Authorization: Bearer
+ * <token>` from sign-in), this instance's session load, API_KEY_WAIT_MS at
+ * most. getUser checks sessions synchronously against the ones this instance
+ * has loaded, so without this a session request that reached a new instance
+ * first was refused 401 as if the token were invalid. A request with
+ * neither waits for nothing. withTiming calls this for every route it wraps;
+ * a handler that is not wrapped calls it itself before it reads the caller.
+ */
 export async function waitForCredentials(req: NextRequest): Promise<void> {
-  const loads: Array<Promise<boolean>> = [];
-  if (apiKeysOn(req).some((k) => parseApiKey(k))) loads.push(keysLoadedWithin(API_KEY_WAIT_MS));
-  if (sessionTokenOn(req)) loads.push(loadedWithin(sessionsLoaded, API_KEY_WAIT_MS));
-  await Promise.all(loads);
+  await Promise.all([
+    waitForApiKeys(req),
+    sessionTokenOn(req) ? within(API_KEY_WAIT_MS, sessionsLoaded(), false) : undefined,
+  ]);
 }
 
 /**
@@ -372,7 +382,7 @@ export async function waitForCredentials(req: NextRequest): Promise<void> {
  * to load.
  */
 export async function waitForSessionToken(token: string | null | undefined): Promise<void> {
-  if (token && isSessionToken(token)) await loadedWithin(sessionsLoaded, API_KEY_WAIT_MS);
+  if (token && isSessionToken(token)) await within(API_KEY_WAIT_MS, sessionsLoaded(), false);
 }
 
 /**
@@ -390,27 +400,29 @@ export function sessionNotCheckedYet(token: string | null | undefined): NextResp
 }
 
 /**
- * For a route that reads the key store itself (the dashboard's key list and
- * revoke, agent activity): wait for this instance's keys to load. Returns the
- * 503 to answer when they could not be, so the route never shows a partial
- * list or calls a key it has not loaded "not found"; null to go on.
+ * For a route that reads the business's keys itself (the dashboard's key
+ * list, agent activity): read them from the database first, so keys made or
+ * revoked on any instance show. Returns the 503 to answer when they could not
+ * be read, so the route never shows a partial list or calls a key "not
+ * found"; null to go on.
  */
-export async function requireApiKeysLoaded(): Promise<NextResponse | null> {
-  if (await keysLoadedWithin(API_KEY_WAIT_MS)) return null;
-  return keysUnavailable("API keys cannot be read right now. Retry shortly.");
+export async function requireBusinessApiKeys(businessId: string): Promise<NextResponse | null> {
+  if (await within(API_KEY_WAIT_MS, loadBusinessApiKeys(businessId), false)) return null;
+  return apiKeysUnavailable("API keys cannot be read right now. Retry shortly.");
 }
 
 /**
  * The response for a request getUser could not authenticate: 503 when it
  * carried a well-formed API key, or session token, this instance could not
- * check yet (its keys or sessions have not loaded; the credential may be
- * valid, and a caller told 401 would throw it away), 403 when it carried a
- * valid API key without the permission the request needs (`keyNeeds`, as
- * passed to getUser), else 401.
+ * check yet (for a key: the database did not answer in time, or too many
+ * unknown keys were looked up; for a session token: this instance's
+ * sessions have not loaded; the credential may be valid, and a caller told
+ * 401 would throw it away), 403 when it carried a valid API key without the
+ * permission the request needs (`keyNeeds`, as passed to getUser), else 401.
  */
 export function unauthenticated(req: NextRequest, keyNeeds: KeyPermission = "write"): NextResponse {
   if (apiKeysOn(req).some((k) => apiKeyNotYetCheckable(k))) {
-    return keysUnavailable("API keys cannot be checked right now. Retry shortly; the key was not rejected.");
+    return apiKeysUnavailable("API keys cannot be checked right now. Retry shortly; the key was not rejected.");
   }
   const sessionUnchecked = sessionNotCheckedYet(sessionTokenOn(req));
   if (sessionUnchecked) return sessionUnchecked;

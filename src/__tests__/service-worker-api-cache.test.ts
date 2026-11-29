@@ -79,7 +79,7 @@ const SIGNED_IN_READS: [string, string][] = [
   ["a business's submissions", "/api/v1/submissions?businessId=biz_test_alpha"],
   ["the referrals summary", "/api/v1/referrals/me"],
   ["the session check", "/api/v1/auth"],
-  ["an influencer's Discover feed, which names the influencer", "/api/v1/discover?influencerId=inf_test_beta"],
+  ["an influencer's Discover feed", "/api/v1/campaigns?state=active&perPage=100"],
   ["the flags, which are worked out for the caller", "/api/v1/flags"],
 ];
 

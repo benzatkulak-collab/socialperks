@@ -11,7 +11,7 @@
 
 import type { NextRequest } from "next/server";
 import { ok, err, requireAuth,
-  requireCsrf, rateLimit, parseBody, withTiming, requireApiKeysLoaded, subscriptionsUnavailable } from "../_shared";
+  requireCsrf, rateLimit, parseBody, withTiming, requireBusinessApiKeys, apiKeysUnavailable, subscriptionsUnavailable } from "../_shared";
 import { createApiKey, listApiKeysForBusiness } from "@/lib/auth/api-keys";
 import { getBusinessPlan, checkFeatureAccess } from "@/lib/billing/enforcement";
 import { hydrateSubscriptions } from "@/lib/billing/store";
@@ -39,9 +39,10 @@ export const GET = withTiming(async (req: NextRequest) => {
     return err("NO_BUSINESS", "Account is not associated with a business.", 400);
   }
 
-  // Cold-start: list from the loaded keys, never from an empty cache.
-  const notLoaded = await requireApiKeysLoaded();
-  if (notLoaded) return notLoaded;
+  // From the database, so the list holds the keys made and revoked on every
+  // instance; never a partial list from this instance's memory.
+  const notRead = await requireBusinessApiKeys(user.businessId);
+  if (notRead) return notRead;
 
   const keys = listApiKeysForBusiness(user.businessId).map((k) => ({
     id: k.id,
@@ -144,6 +145,11 @@ export const POST = withTiming(async (req: NextRequest) => {
     permissions,
     expiresAt,
   });
+  // A key the database does not hold works nowhere but here, and only until
+  // this instance is replaced: hand out none.
+  if (!(await created.saved)) {
+    return apiKeysUnavailable("The API key could not be saved, so none was created. Retry shortly.");
+  }
 
   // CRITICAL: plaintext is in `key` and surfaces ONCE here. Never again.
   return ok(

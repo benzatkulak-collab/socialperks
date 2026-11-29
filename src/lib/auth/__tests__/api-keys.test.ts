@@ -165,9 +165,9 @@ describe("createApiKey + verifyApiKey", () => {
     expect(verifyApiKey(tampered)).toBeNull();
   });
 
-  it("rejects a revoked key", () => {
+  it("rejects a revoked key", async () => {
     const k = createApiKey({ businessId: "biz-1", agentName: "claude" });
-    revokeApiKey({ id: k.record.id, businessId: "biz-1" });
+    await revokeApiKey({ id: k.record.id, businessId: "biz-1" });
     expect(verifyApiKey(k.plaintext)).toBeNull();
   });
 
@@ -240,20 +240,20 @@ describe("listApiKeysForBusiness", () => {
 // ─── revokeApiKey ───────────────────────────────────────────────────────────
 
 describe("revokeApiKey", () => {
-  it("revokes a key the business owns", () => {
+  it("revokes a key the business owns", async () => {
     const k = createApiKey({ businessId: "biz-1", agentName: "x" });
-    expect(revokeApiKey({ id: k.record.id, businessId: "biz-1" })).toBe(true);
+    expect(await revokeApiKey({ id: k.record.id, businessId: "biz-1" })).toBe(true);
     expect(verifyApiKey(k.plaintext)).toBeNull();
   });
 
-  it("refuses cross-business revocation", () => {
+  it("refuses cross-business revocation", async () => {
     const k = createApiKey({ businessId: "biz-1", agentName: "x" });
-    expect(revokeApiKey({ id: k.record.id, businessId: "biz-other" })).toBe(false);
+    expect(await revokeApiKey({ id: k.record.id, businessId: "biz-other" })).toBe(false);
     // Original key still works for biz-1.
     expect(verifyApiKey(k.plaintext)).not.toBeNull();
   });
 
-  it("is idempotent on unknown ids", () => {
-    expect(revokeApiKey({ id: "does-not-exist", businessId: "biz-1" })).toBe(false);
+  it("is idempotent on unknown ids", async () => {
+    expect(await revokeApiKey({ id: "does-not-exist", businessId: "biz-1" })).toBe(false);
   });
 });

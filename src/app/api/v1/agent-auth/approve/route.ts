@@ -20,7 +20,7 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, requireAuth, requireCsrf, rateLimit, parseBody, withTiming, subscriptionsUnavailable } from "../../_shared";
+import { ok, err, requireAuth, requireCsrf, rateLimit, parseBody, withTiming, apiKeysUnavailable, subscriptionsUnavailable } from "../../_shared";
 import { createApiKey } from "@/lib/auth/api-keys";
 import {
   createAuthorizationCode,
@@ -142,6 +142,11 @@ export const POST = withTiming(async (req: NextRequest) => {
   } catch (e) {
     console.error("[agent-auth] key creation failed", e);
     return err("INTERNAL_ERROR", "Failed to mint API key. Please try again.", 500);
+  }
+  // The agent's calls can reach any instance, and only a key the database
+  // holds can be checked there: hand out no code for one it does not.
+  if (!(await created.saved)) {
+    return apiKeysUnavailable("The API key could not be saved, so none was created. Retry shortly.");
   }
 
   // ── Stash the plaintext under a single-use code ────────────────────

@@ -12,7 +12,15 @@ import { formatNumber } from "@/lib/shared/formatters";
 import { PLATFORMS } from "@/lib/platforms";
 import { useSubmissions } from "@/lib/hooks/use-submissions";
 import type { SeedData, SeedInfluencer } from "@/lib/seed";
-import { type MarketplaceCampaign, TIER_COLORS, buildMarketplaceCampaigns } from "@/components/influencer/marketplace-utils";
+import {
+  type ListedCampaign,
+  type MarketplaceCampaign,
+  MAX_ACTION_EFFORT,
+  TIER_COLORS,
+  perkLabel,
+  toMarketplaceCampaign,
+  withChosenAction,
+} from "@/components/influencer/marketplace-utils";
 import { SubmissionModal } from "@/components/influencer/submission-modal";
 import { SectionErrorBoundary } from "@/components/ui/section-error-boundary";
 import { DashboardSkeleton, EarningsSkeleton } from "@/components/ui/portal-skeletons";
@@ -45,6 +53,19 @@ async function refusalOf(res: Response): Promise<string> {
 }
 
 // ═══════════════ Influencer Portal ═══════════════
+
+/** One page of GET /api/v1/campaigns: the most the route returns at once. */
+const CAMPAIGNS_PER_LOAD = 100;
+
+/** The effort filter's band for a catalogue effort (0 to MAX_ACTION_EFFORT). */
+function effortBand(effort: number): "low" | "medium" | "high" {
+  return effort <= 1 ? "low" : effort === 2 ? "medium" : "high";
+}
+
+/** Whole days from now until `iso`, never below 0. */
+function daysUntil(iso: string): number {
+  return Math.max(0, Math.ceil((new Date(iso).getTime() - Date.now()) / 86_400_000));
+}
 
 export interface InfluencerPortalProps {
   influencer: SeedInfluencer;
@@ -107,61 +128,49 @@ export function InfluencerPortal({
   const [effortFilter, setEffortFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
 
-  const [marketplaceCampaigns, setMarketplaceCampaigns] = useState<MarketplaceCampaign[]>(() => buildMarketplaceCampaigns(data));
+  // The campaigns businesses have launched and left active, as
+  // GET /api/v1/campaigns lists them for an account with no business: their
+  // real ids, actions and rewards, and nothing made up. A list that could not
+  // be read is "failed", which the tab never shows as "no campaigns".
+  const [marketplaceCampaigns, setMarketplaceCampaigns] = useState<MarketplaceCampaign[]>([]);
+  const [campaignsTotal, setCampaignsTotal] = useState(0);
+  // How many the server listed in this read; the tab may offer fewer.
+  const [campaignsListed, setCampaignsListed] = useState(0);
+  const [campaignsStatus, setCampaignsStatus] = useState<"loading" | "ready" | "failed">("loading");
+  const [campaignsAttempt, setCampaignsAttempt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
+    setCampaignsStatus("loading");
     async function fetchCampaigns() {
       try {
-        // Previously hit /api/v1/campaigns?status=active which is
-        // tenant-scoped — for an influencer (businessId: null) the
-        // tenant context is empty so this returned no rows and the
-        // Discover tab always showed "0 campaigns". Use the
-        // influencer-facing /discover endpoint instead, which scores
-        // campaigns against the influencer's niches/platforms.
-        const res = await fetch(
-          `/api/v1/discover?influencerId=${encodeURIComponent(influencer.id)}`,
-          { credentials: "include" }
-        );
-        if (!res.ok) return;
+        const res = await apiFetch(`/api/v1/campaigns?state=active&perPage=${CAMPAIGNS_PER_LOAD}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
-        const campaigns = json.data?.campaigns ?? [];
-        if (cancelled || campaigns.length === 0) return;
-
-        // /discover returns a different shape from /campaigns — has
-        // campaignId/campaignName plus discoverability score fields.
-        const mapped: MarketplaceCampaign[] = campaigns.map((c: Record<string, unknown>) => ({
-          id: (c.campaignId ?? c.id) as string,
-          businessId: (c.businessId ?? c.business_id) as string,
-          businessName: (c.businessName as string) ?? "Business",
-          businessType: (c.businessType as string) ?? "",
-          businessAvatar: (c.businessAvatar as string) ?? "\uD83C\uDFEA",
-          campaignName: (c.campaignName ?? c.name) as string,
-          description: (c.description as string) ?? "",
-          perkValue: (c.discountValue ?? c.discount_value) as number,
-          perkType: ((c.discountType ?? c.discount_type) as "pct" | "dol") ?? "pct",
-          platform: "Multiple",
-          platformIcon: "\uD83D\uDCF1",
-          actionId: ((c.actions as string[]) ?? [])[0] ?? "",
-          actionsRequired: (c.actions as string[]) ?? [],
-          effortLevel: 2,
-        }));
-        setMarketplaceCampaigns(mapped);
+        const listed: unknown = json.data?.campaigns;
+        if (!Array.isArray(listed)) throw new Error("No campaign list in the answer");
+        if (cancelled) return;
+        setMarketplaceCampaigns((listed as ListedCampaign[]).flatMap((c) => toMarketplaceCampaign(c) ?? []));
+        setCampaignsListed(listed.length);
+        setCampaignsTotal(typeof json.data?.total === "number" ? json.data.total : listed.length);
+        setCampaignsStatus("ready");
       } catch {
-        // Keep fallback generated campaigns
+        if (!cancelled) setCampaignsStatus("failed");
       }
     }
     fetchCampaigns();
     return () => { cancelled = true; };
-  }, [influencer.id]);
+  }, [campaignsAttempt]);
+
+  const handleRetryCampaigns = useCallback(() => setCampaignsAttempt((n) => n + 1), []);
 
   const filteredCampaigns = useMemo(() => {
     return marketplaceCampaigns.filter((c) => {
-      if (platformFilter !== "all" && c.platform !== platformFilter) return false;
-      if (effortFilter !== "all" && String(c.effortLevel) !== effortFilter) return false;
+      if (platformFilter !== "all" && !c.platforms.includes(platformFilter)) return false;
+      if (effortFilter !== "all" && effortBand(c.effortLevel) !== effortFilter) return false;
       if (searchQuery) {
         const q = searchQuery.toLowerCase();
-        const name = c.campaignName?.toLowerCase() ?? "";
+        const name = c.campaignName.toLowerCase();
         const business = c.businessName?.toLowerCase() ?? "";
         if (!name.includes(q) && !business.includes(q)) return false;
       }
@@ -170,7 +179,7 @@ export function InfluencerPortal({
   }, [marketplaceCampaigns, platformFilter, effortFilter, searchQuery]);
 
   const platforms = useMemo(() => {
-    const set = new Set(marketplaceCampaigns.map((c) => c.platform));
+    const set = new Set(marketplaceCampaigns.flatMap((c) => c.platforms));
     return Array.from(set).sort();
   }, [marketplaceCampaigns]);
 
@@ -181,11 +190,12 @@ export function InfluencerPortal({
 
   const portalTabs = useMemo(() => [
     { id: "dashboard", label: "Dashboard" },
-    { id: "discover", label: "Discover", count: marketplaceCampaigns.length },
+    // No count until the list has been read: a failed read is not "0".
+    { id: "discover", label: "Discover", count: campaignsStatus === "ready" ? marketplaceCampaigns.length : undefined },
     { id: "earnings", label: "Earnings", count: submissions.length || undefined },
     { id: "wallet", label: "Wallet", count: walletAvailableBalance > 0 ? walletAvailableBalance : undefined },
     { id: "profile", label: "Profile" },
-  ], [marketplaceCampaigns.length, submissions.length, walletAvailableBalance]);
+  ], [campaignsStatus, marketplaceCampaigns.length, submissions.length, walletAvailableBalance]);
 
   // Memoized computed stats
   const totalEarned = useMemo(
@@ -228,7 +238,7 @@ export function InfluencerPortal({
       id: "sub-" + crypto.randomUUID().replace(/-/g, "").slice(0, 9),
       campaignId: campaign.id,
       campaignName: campaign.campaignName,
-      businessName: campaign.businessName,
+      businessName: campaign.businessName ?? "",
       proofUrl,
       proofType,
       notes,
@@ -456,12 +466,46 @@ export function InfluencerPortal({
           <div className="animate-fade-up">
             <h1 className="font-heading text-2xl italic mb-1 sm:text-3xl">Discover Campaigns</h1>
             <p className="text-sm text-brand-dim mb-4 sm:mb-6">
-              {filteredCampaigns.length} campaigns from local businesses
+              {campaignsStatus === "ready"
+                ? campaignsTotal > campaignsListed
+                  ? `From the ${campaignsListed} newest of ${campaignsTotal} live campaigns`
+                  : `${marketplaceCampaigns.length} live ${marketplaceCampaigns.length === 1 ? "campaign" : "campaigns"}`
+                : "Campaigns businesses have launched"}
             </p>
             <div aria-live="polite" className="sr-only">
-              {filteredCampaigns.length} campaigns found
+              {campaignsStatus === "ready" && `${filteredCampaigns.length} campaigns found`}
             </div>
 
+            {campaignsStatus === "loading" && (
+              <Card className="text-center py-10">
+                <div className="text-sm text-brand-muted" role="status">Loading campaigns...</div>
+              </Card>
+            )}
+
+            {campaignsStatus === "failed" && (
+              <Card className="text-center py-10">
+                <div className="text-sm font-bold mb-1" role="alert">Campaigns could not be loaded.</div>
+                <div className="text-xs text-brand-dim mb-3">This is not the same as there being none. Try again in a moment.</div>
+                <Button size="sm" onClick={handleRetryCampaigns}>Try again</Button>
+              </Card>
+            )}
+
+            {campaignsStatus === "ready" && campaignsListed === 0 && (
+              <Card className="text-center py-10">
+                <div className="text-sm font-bold mb-1">No business has a live campaign right now.</div>
+                <div className="text-xs text-brand-dim">When a business launches one, it shows here.</div>
+              </Card>
+            )}
+
+            {campaignsStatus === "ready" && campaignsListed > 0 && marketplaceCampaigns.length === 0 && (
+              <Card className="text-center py-10">
+                <div className="text-sm font-bold mb-1">None of the live campaigns can be done from the portal yet.</div>
+                <div className="text-xs text-brand-dim">Their actions are not ones the portal can take proof for.</div>
+              </Card>
+            )}
+
+            {campaignsStatus === "ready" && marketplaceCampaigns.length > 0 && (
+            <>
             {/* Filters */}
             <Card className="mb-4">
               <div className="flex flex-col sm:flex-row gap-3">
@@ -490,9 +534,9 @@ export function InfluencerPortal({
                   className="px-3 py-2 rounded-md border border-brand-border bg-brand-bg text-brand-text text-sm font-body outline-none focus:border-brand-cyan cursor-pointer appearance-none"
                 >
                   <option value="all">Any Effort</option>
-                  <option value="1">Low (1)</option>
-                  <option value="2">Medium (2)</option>
-                  <option value="3">High (3)</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
                 </select>
               </div>
             </Card>
@@ -501,32 +545,39 @@ export function InfluencerPortal({
             <div className="space-y-3">
               {filteredCampaigns.map((campaign) => {
                 const applied = appliedCampaigns.has(campaign.id);
+                const daysLeft = daysUntil(campaign.expiresAt);
                 return (
                   <Card key={campaign.id}>
-                    <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                    <div data-campaign-id={campaign.id} className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                       <div className="flex-1">
                         <div className="flex items-center gap-2 mb-1">
-                          <span className="text-lg">{campaign.platformIcon}</span>
+                          <span className="text-lg">{campaign.platforms.length === 1 ? campaign.actions[0].platformIcon : "\uD83D\uDCF1"}</span>
                           <span className="text-sm font-bold text-brand-text">{campaign.campaignName}</span>
                         </div>
-                        <div className="text-xs text-brand-muted mb-2">
-                          {campaign.businessAvatar} {campaign.businessName} &middot; {campaign.businessType}
+                        {campaign.businessName && (
+                          <div className="text-xs text-brand-muted mb-2">{campaign.businessName}</div>
+                        )}
+                        <div className="text-xs text-brand-dim mb-2">
+                          {campaign.actions.length > 1 ? "Complete one of these actions:" : "Complete this action:"}
                         </div>
-                        <div className="text-xs text-brand-dim mb-2">{campaign.description}</div>
                         <div className="flex gap-2 flex-wrap">
-                          {campaign.actionsRequired.map((a) => (
-                            <span key={a} className="px-2 py-0.5 rounded-md bg-brand-elevated text-3xs text-brand-text">{a}</span>
+                          {campaign.actions.map((a) => (
+                            <span key={a.id} className="px-2 py-0.5 rounded-md bg-brand-elevated text-3xs text-brand-text">{a.label}</span>
                           ))}
                           <span className="px-2 py-0.5 rounded-md bg-brand-elevated text-3xs text-brand-muted">
-                            Effort: {"\u25CF".repeat(campaign.effortLevel)}{"\u25CB".repeat(5 - campaign.effortLevel)}
+                            Effort: {"\u25CF".repeat(campaign.effortLevel)}{"\u25CB".repeat(MAX_ACTION_EFFORT - campaign.effortLevel)}
                           </span>
+                        </div>
+                        <div className="text-3xs text-brand-muted mt-2">
+                          {daysLeft} {daysLeft === 1 ? "day" : "days"} left
+                          {campaign.spotsLeft !== null && <> &middot; {campaign.spotsLeft} {campaign.spotsLeft === 1 ? "spot" : "spots"} left</>}
                         </div>
                       </div>
                       <div className="flex flex-col items-end gap-2 min-w-[100px]">
                         <div className="font-mono text-lg font-semibold text-brand-green">
-                          {campaign.perkValue}{campaign.perkType === "pct" ? "%" : "$"}
+                          {perkLabel(campaign)}
                         </div>
-                        <div className="text-3xs text-brand-muted">perk value</div>
+                        <div className="text-3xs text-brand-muted">your perk</div>
                         {applied ? (
                           <span className="px-3 py-1.5 rounded-md bg-brand-green/10 text-brand-green text-xs font-semibold">
                             Applied
@@ -547,6 +598,8 @@ export function InfluencerPortal({
                 </Card>
               )}
             </div>
+            </>
+            )}
           </div>
           </SectionErrorBoundary>
         )}
@@ -766,7 +819,9 @@ export function InfluencerPortal({
       {showSubmitModal && (
         <SubmissionModal
           campaign={showSubmitModal}
-          onSubmit={(proofUrl, proofType, notes) => handleSubmitProof(showSubmitModal, proofUrl, proofType, notes)}
+          onSubmit={(proofUrl, proofType, notes, actionId) =>
+            handleSubmitProof(withChosenAction(showSubmitModal, actionId), proofUrl, proofType, notes)
+          }
           onClose={handleCloseSubmitModal}
         />
       )}
