@@ -86,7 +86,7 @@ export const GLOSSARY_ENTRIES: GlossaryEntry[] = [
   ),
   entry(
     "Influencer",
-    "An individual with a substantial social media following who participates in Social Perks campaigns from the supply side. Influencers have rate cards, niches, follower counts, and engagement rates. Tiers: micro (1K-10K followers), mid (10K-100K), macro (100K-1M), mega (1M+). Most Social Perks campaign volume comes from regular customers, not influencers — but the influencer marketplace is available.",
+    "An individual with a substantial social media following who participates in Social Perks campaigns from the supply side. Influencers have rate cards, niches, follower counts, and engagement rates. Tiers: micro (under 10K followers), mid (10K-100K), macro (100K-1M), mega (1M+). Most Social Perks campaign volume comes from regular customers, not influencers — but the influencer marketplace is available.",
     { category: "marketing", related: ["follower-tier"] }
   ),
   entry(

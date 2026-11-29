@@ -27,7 +27,7 @@ extend from there.
 2. `/b/[slug]` business public profiles — LocalBusiness JSON-LD
 3. `/i/[slug]` influencer profiles — Person JSON-LD, status band
 4. `/leaderboard` — top creators + businesses, ItemList JSON-LD
-5. Invite-to-unlock viral loop — `<InviteUnlock>` on `/c/[campaignId]`. **Removed 2026-11-29:** approval never paid the promised upgrade, so the page now shows `<ShareCampaign>`, which asks for a share and promises nothing. Phase 14 below would also need the review route to pay the upgrade.
+5. Invite-to-unlock viral loop — `<InviteUnlock>` on `/c/[campaignId]`. **Removed 2026-11-29:** approval never paid the promised upgrade, so the page now shows `<ShareCampaign>`, which asks for a share and promises nothing. Phase 14's `/api/v1/campaigns/invite-track`, which nothing called, is deleted too. Building Phase 14 would also need the review route to pay the upgrade.
 6. `/in/[city]` programmatic city pages — `src/lib/cities.ts`
 7. Dynamic OG cards — `/api/og/business`, `/api/og/influencer`
 8. 30-second signup fast path — auth-form skip-role-picker on plan intent
