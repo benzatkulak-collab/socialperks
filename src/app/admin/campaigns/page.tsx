@@ -13,18 +13,18 @@ type State = "draft" | "active" | "paused" | "ended" | "expired";
 
 interface Campaign {
   id: string;
-  campaignId?: string;
   businessId: string;
   name?: string;
   state: State;
-  completions?: number | { total: number };
-  maxCompletions?: number | null;
-  launchedAt?: string;
+  /** Approved completions, and the most allowed: null for no limit. */
+  completions: { current: number; max: number | null };
+  /** When the campaign was launched, and when it runs out. */
+  expiry: { launchedAt: string; expiresAt: string };
+  // No campaign route sends these four; the drawer shows each only when present.
   tier?: string;
   rewardAmount?: number;
   actionId?: string;
   platformId?: string;
-  endedAt?: string;
 }
 
 const STATE_FILTERS: Array<{ value: State | "all"; label: string }> = [
@@ -51,12 +51,6 @@ function formatDate(iso?: string): string {
   return new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 }
 
-function completionsOf(c: Campaign): number {
-  if (typeof c.completions === "number") return c.completions;
-  if (typeof c.completions === "object" && c.completions !== null) return c.completions.total ?? 0;
-  return 0;
-}
-
 export default function AdminCampaignsPage() {
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [loading, setLoading] = useState(true);
@@ -80,7 +74,7 @@ export default function AdminCampaignsPage() {
           (c) =>
             (c.name ?? "").toLowerCase().includes(s) ||
             c.businessId.toLowerCase().includes(s) ||
-            (c.campaignId ?? c.id).toLowerCase().includes(s)
+            c.id.toLowerCase().includes(s)
         );
       }
       setCampaigns(list);
@@ -97,7 +91,7 @@ export default function AdminCampaignsPage() {
       const res = await apiFetch("/api/v1/admin/campaigns", {
         method: "POST",
         body: JSON.stringify({
-          campaignId: selected.campaignId ?? selected.id,
+          campaignId: selected.id,
           action: act,
           reason,
         }),
@@ -121,7 +115,7 @@ export default function AdminCampaignsPage() {
     active: campaigns.filter((c) => c.state === "active").length,
     paused: campaigns.filter((c) => c.state === "paused").length,
     ended: campaigns.filter((c) => c.state === "ended" || c.state === "expired").length,
-    completions: campaigns.reduce((sum, c) => sum + completionsOf(c), 0),
+    completions: campaigns.reduce((sum, c) => sum + c.completions.current, 0),
   };
 
   return (
@@ -201,23 +195,23 @@ export default function AdminCampaignsPage() {
               )}
               {!loading && campaigns.map((c) => (
                 <tr
-                  key={c.id ?? c.campaignId}
+                  key={c.id}
                   className="border-b border-brand-border/50 hover:bg-brand-surface/30 transition-colors cursor-pointer"
                   onClick={() => setSelected(c)}
                 >
                   <td className="px-4 py-3">
-                    <p className="text-sm text-brand-text truncate">{c.name ?? c.campaignId ?? c.id}</p>
-                    <p className="text-2xs text-brand-muted font-mono truncate">{c.campaignId ?? c.id}</p>
+                    <p className="text-sm text-brand-text truncate">{c.name ?? c.id}</p>
+                    <p className="text-2xs text-brand-muted font-mono truncate">{c.id}</p>
                   </td>
                   <td className="px-4 py-3 text-xs text-brand-dim font-mono">{c.businessId}</td>
                   <td className="px-4 py-3">
                     <Badge color={stateColor(c.state)} dot size="sm">{c.state}</Badge>
                   </td>
                   <td className="px-4 py-3 text-xs text-brand-text font-mono">
-                    {completionsOf(c)}
-                    {c.maxCompletions && <span className="text-brand-muted"> / {c.maxCompletions}</span>}
+                    {c.completions.current}
+                    {c.completions.max !== null && <span className="text-brand-muted"> / {c.completions.max}</span>}
                   </td>
-                  <td className="px-4 py-3 text-xs text-brand-dim font-mono">{formatDate(c.launchedAt)}</td>
+                  <td className="px-4 py-3 text-xs text-brand-dim font-mono">{formatDate(c.expiry.launchedAt)}</td>
                   <td className="px-4 py-3 text-right">
                     <button
                       onClick={(e) => { e.stopPropagation(); setSelected(c); }}
@@ -268,9 +262,9 @@ function CampaignDrawer({
         <div className="px-6 py-5 border-b border-brand-border flex items-center justify-between">
           <div className="min-w-0">
             <h2 className="font-heading text-lg text-brand-white italic truncate">
-              {campaign.name ?? campaign.campaignId ?? campaign.id}
+              {campaign.name ?? campaign.id}
             </h2>
-            <p className="text-xs text-brand-muted font-mono truncate">{campaign.campaignId ?? campaign.id}</p>
+            <p className="text-xs text-brand-muted font-mono truncate">{campaign.id}</p>
           </div>
           <button onClick={onClose} className="text-brand-muted hover:text-brand-text text-xl leading-none">×</button>
         </div>
@@ -292,7 +286,8 @@ function CampaignDrawer({
             <div>
               <p className="text-2xs uppercase font-mono text-brand-muted mb-1">Completions</p>
               <p className="text-sm text-brand-text font-mono">
-                {completionsOf(campaign)}{campaign.maxCompletions ? ` / ${campaign.maxCompletions}` : ""}
+                {campaign.completions.current}
+                {campaign.completions.max !== null ? ` / ${campaign.completions.max}` : ""}
               </p>
             </div>
             {campaign.platformId && (
@@ -315,7 +310,7 @@ function CampaignDrawer({
             )}
             <div>
               <p className="text-2xs uppercase font-mono text-brand-muted mb-1">Launched</p>
-              <p className="text-xs text-brand-dim font-mono">{formatDate(campaign.launchedAt)}</p>
+              <p className="text-xs text-brand-dim font-mono">{formatDate(campaign.expiry.launchedAt)}</p>
             </div>
           </div>
 
