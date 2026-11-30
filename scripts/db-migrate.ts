@@ -52,6 +52,15 @@ async function main() {
   const result = await runMigrations(db);
   const elapsed = Date.now() - start;
 
+  // Start-up fix-ups: a failed one does not fail the migration, so say it here.
+  for (const fixup of result.fixups ?? []) {
+    if (fixup.status === "changed") {
+      console.log(`✓ Fix-up: changed ${fixup.column} from uuid to ${fixup.to}`);
+    } else if (fixup.status === "failed") {
+      console.error(`✗ Fix-up failed: ${fixup.column} was not changed to ${fixup.to}: ${fixup.error ?? "unknown error"}`);
+    }
+  }
+
   if (!result.success) {
     console.error(`\n✗ Migration failed after ${elapsed}ms:`);
     console.error(result.error ?? "unknown error");

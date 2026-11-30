@@ -43,10 +43,11 @@ const GRANT = (businessIdExpr: string) =>
 // Business name (one auth_users row, oldest first) and plan (first active or
 // trialing subscription, as getBusinessPlan decides; else none, read as free).
 // business_id is compared as text on both sides here. Production's
-// business_subscriptions.business_id is a uuid (its first schema, of
-// 2026-05-29, made it one; CREATE TABLE IF NOT EXISTS never changed it), where
-// a new database has varchar(100); auth_users.business_id is a varchar, and
-// Postgres has no uuid = varchar. As text, the query is right on both shapes.
+// business_subscriptions.business_id was a uuid from its first schema
+// (2026-05-29) until the boot fix-up changeBusinessSubscriptionsBusinessIdToText
+// (migrate.ts) changes it to text; a new database has text, and one made from
+// 2026-05-31 may have varchar(100). auth_users.business_id is a varchar, and
+// Postgres has no uuid = varchar. As text, the query is right on every shape.
 const BUSINESSES_SQL = `
   select distinct on (u.business_id)
     u.business_id as business_id, u.name as name,

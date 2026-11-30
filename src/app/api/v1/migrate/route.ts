@@ -64,11 +64,15 @@ export const POST = withTiming(async (req: NextRequest) => {
     return err("MIGRATION_FAILED", result.error ?? "Unknown error", 500);
   }
 
+  // What the start-up fix-ups did; a failed one does not fail the migration.
+  const fixups = result.fixups ?? [];
+
   if (result.skipped) {
     return ok({
       message: "Schema migration already applied — no changes needed",
       migrationName: result.migrationName,
       durationMs: result.durationMs,
+      fixups,
     });
   }
 
@@ -79,6 +83,7 @@ export const POST = withTiming(async (req: NextRequest) => {
     tablesCreated: result.tablesCreated,
     indexesCreated: result.indexesCreated,
     durationMs: result.durationMs,
+    fixups,
   });
 });
 

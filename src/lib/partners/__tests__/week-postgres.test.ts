@@ -2,10 +2,11 @@
  * The partner API's reads against a real Postgres, with business_subscriptions
  * in both of the shapes it has.
  *
- * A new database gets business_subscriptions.business_id as varchar(100), as
+ * A new database gets business_subscriptions.business_id as text, as
  * schema.ts has it now. Production's table is older: its first schema was
  * migrated on 2026-05-29, when schema.ts still made business_id a uuid with a
- * foreign key to businesses, and CREATE TABLE IF NOT EXISTS never changed it.
+ * foreign key to businesses, and CREATE TABLE IF NOT EXISTS never changed it
+ * (the boot fix-up changeBusinessSubscriptionsBusinessIdToText now does).
  * auth_users.business_id is a varchar, so a plain comparison of the two
  * failed every partner call there with "operator does not exist: uuid =
  * character varying", while a fake database, and a new one, accepted it.
