@@ -20,6 +20,7 @@ import { describe, it, expect, vi, beforeAll, afterAll } from "vitest";
 import postgres from "postgres";
 import { NextRequest } from "next/server";
 import type { Subscription } from "@/lib/billing/store";
+import type { FixupOutcome } from "@/lib/db/migrate";
 
 const { captureError } = vi.hoisted(() => ({ captureError: vi.fn() }));
 vi.mock("@/lib/monitoring", async (importOriginal) => ({
@@ -179,6 +180,23 @@ async function recordedMigrations(): Promise<string[]> {
   return (await direct`select name from _migrations order by version`).map((r) => r.name as string);
 }
 
+/**
+ * Wait until n sessions are queued for an exclusive lock on
+ * business_subscriptions, for at most 3 seconds: under the fix-up's own
+ * 5-second lock_timeout, so the test lets go before the waiters give up.
+ */
+async function waitersForTheTable(n: number): Promise<void> {
+  for (let i = 0; i < 150; i++) {
+    const [row] = await direct`
+      select count(*)::int as n from pg_locks
+       where locktype = 'relation' and relation = 'business_subscriptions'::regclass
+         and mode = 'AccessExclusiveLock' and not granted`;
+    if (row.n >= n) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`fewer than ${n} sessions waited for a lock on business_subscriptions`);
+}
+
 // In CI these tests must run: skipped there, the uuid column would pass again.
 it.runIf(process.env.CI)("runs in CI, where TEST_DATABASE_URL is set, so the tests below are not skipped", () => {
   expect(SERVER, "TEST_DATABASE_URL is not set in CI").toBeTruthy();
@@ -302,17 +320,34 @@ describe.skipIf(!SERVER)("business_subscriptions.business_id on a real Postgres"
     expect(await subscriptionRows()).toHaveLength(2);
   });
 
-  it("two instances starting at once both get through, and the column is changed once", async () => {
+  it("two instances that both find a uuid and wait for the table: one changes it, the other then finds it done, and neither fails", async () => {
     await direct.unsafe(PRODUCTION_SHAPE);
     const a = await instance();
     const b = await instance();
+    // Each instance reads the subscriptions as it starts; let those reads finish first.
+    await Promise.all([a.store.hydrateSubscriptions(), b.store.hydrateSubscriptions()]);
 
-    const outcomes = await Promise.all([
-      a.migrate.changeBusinessSubscriptionsBusinessIdToText(),
-      b.migrate.changeBusinessSubscriptionsBusinessIdToText(),
-    ]);
+    // A third connection holds the table, so both fix-ups get past their first
+    // check (still a uuid) and wait for its lock; then it lets go.
+    const holder = postgres(process.env.DATABASE_URL!, { max: 1, onnotice: () => {} });
+    let both: Promise<FixupOutcome[]> | undefined;
+    try {
+      await holder.begin(async (tx) => {
+        await tx`lock table business_subscriptions in access share mode`;
+        both = Promise.all([
+          a.migrate.changeBusinessSubscriptionsBusinessIdToText(),
+          b.migrate.changeBusinessSubscriptionsBusinessIdToText(),
+        ]);
+        await waitersForTheTable(2);
+      });
+      const outcomes = await both!;
 
-    expect(outcomes.map((o) => o.status).sort()).toEqual(["changed", "not-needed"]);
+      expect(outcomes.map((o) => o.status).sort()).toEqual(["changed", "not-needed"]);
+      expect(outcomes.map((o) => o.error)).toEqual([undefined, undefined]);
+    } finally {
+      await both?.catch(() => {});
+      await holder.end();
+    }
     expect(await businessIdType()).toEqual(TEXT);
     expect(await businessIdForeignKeys()).toEqual([]);
   });
@@ -320,31 +355,38 @@ describe.skipIf(!SERVER)("business_subscriptions.business_id on a real Postgres"
   it("a view on the column: the schema is still applied and recorded, the failure is reported and nothing is half done; without the view, the next start changes it", async () => {
     await direct.unsafe(PRODUCTION_SHAPE);
     await direct.unsafe(`CREATE VIEW subscription_business_ids AS SELECT business_id FROM business_subscriptions`);
-    await direct`delete from _migrations`;
-    const { migrate } = await instance();
+    try {
+      await direct`delete from _migrations`;
+      const { migrate } = await instance();
 
-    const result = await migrate.runMigrations();
+      const result = await migrate.runMigrations();
 
-    expect(result).toMatchObject({ success: true, skipped: false });
-    expect(await recordedMigrations()).toEqual([result.migrationName]);
-    expect(result.fixups).toEqual([
-      {
-        column: COLUMN,
-        status: "failed",
-        to: "text",
-        error: expect.stringContaining("cannot alter type of a column used by a view or rule"),
-      },
-    ]);
-    expect(await businessIdType()).toEqual(UUID);
-    expect(await businessIdForeignKeys()).toEqual(["business_subscriptions_business_id_fkey"]);
+      expect(result).toMatchObject({ success: true, skipped: false });
+      expect(await recordedMigrations()).toEqual([result.migrationName]);
+      expect(result.fixups).toEqual([
+        {
+          column: COLUMN,
+          status: "failed",
+          to: "text",
+          error: expect.stringContaining("cannot alter type of a column used by a view or rule"),
+        },
+      ]);
+      expect(await businessIdType()).toEqual(UUID);
+      expect(await businessIdForeignKeys()).toEqual(["business_subscriptions_business_id_fkey"]);
 
-    await direct.unsafe(`DROP VIEW subscription_business_ids`);
-    const next = await instance();
-    const again = await next.migrate.runMigrations();
+      await direct.unsafe(`DROP VIEW subscription_business_ids`);
+      const next = await instance();
+      const again = await next.migrate.runMigrations();
 
-    expect(again).toMatchObject({ success: true, skipped: true });
-    expect(again.fixups).toEqual(CHANGED);
-    expect(await businessIdType()).toEqual(TEXT);
+      expect(again).toMatchObject({ success: true, skipped: true });
+      expect(again.fixups).toEqual(CHANGED);
+      expect(await businessIdType()).toEqual(TEXT);
+    } finally {
+      // Whatever happened above, the view goes: left behind, it would stop every
+      // later test from changing business_id's type ("cannot alter type of a
+      // column used by a view or rule").
+      await direct.unsafe(`DROP VIEW IF EXISTS subscription_business_ids`);
+    }
   });
 
   it("a row already there keeps its business_id, as text, and the table's row-security policies are re-created as they were", async () => {

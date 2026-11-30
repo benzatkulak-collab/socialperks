@@ -631,9 +631,13 @@ export async function changeApiKeysBusinessIdToText(conn: DatabaseConnection = d
  * so Postgres refused every subscription the Stripe webhook tried to store
  * ("invalid input syntax for type uuid"), the webhook answered 500, and no
  * paid checkout was stored. This changes the column to text in place, as
- * API_KEYS_BUSINESS_ID_TO_TEXT does for api_keys: under a lock on the table
- * (waiting 5 seconds at most), checked again under it, its foreign keys on
- * the column dropped and its row-security policies re-created as they were.
+ * API_KEYS_BUSINESS_ID_TO_TEXT does for api_keys: under an ACCESS EXCLUSIVE
+ * lock on the table, checked again under it, its foreign keys on the column
+ * dropped and its row-security policies re-created as they were. Dropping the
+ * foreign key also takes an ACCESS EXCLUSIVE lock on businesses (its triggers
+ * there go with it). lock_timeout (5 seconds) applies to each lock wait, not
+ * to the whole change, so one attempt can take about 10 seconds, and reads of
+ * business_subscriptions wait behind it meanwhile.
  * Whether it changed the column is left in socialperks.business_id_changed,
  * for the statement after it, in the same transaction, to read.
  *
@@ -742,7 +746,8 @@ export interface FixupOutcome {
  *   recorded: a start that could not change the column leaves it to the next
  *   one, not to the next release. Once the column is text, a start costs only
  *   the one catalog read, which finds nothing to do.
- * - Never fatal: a lock wait past 5 seconds, a role that does not own the
+ * - Never fatal: a lock wait past 5 seconds (on business_subscriptions, or on
+ *   businesses for the foreign key), a role that does not own the
  *   table, or a view or rule on the column would otherwise hold back the
  *   release's whole schema over one column. The failure is returned for the
  *   caller to report (the boot log prints it and sends it to captureError).
