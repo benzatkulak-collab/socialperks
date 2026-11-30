@@ -78,6 +78,23 @@ export async function runBootMigrations(): Promise<void> {
         { source: "boot-migrate.runBootMigrations" },
       );
     }
+    // A fix-up never fails the migration (runMigrations), so this is the only
+    // place one that failed is seen. It runs again on the next start.
+    for (const fixup of result.fixups ?? []) {
+      if (fixup.status === "changed") {
+        console.warn(`[startup] Schema fix-up: changed ${fixup.column} from uuid to ${fixup.to}`);
+      } else if (fixup.status === "failed") {
+        const error = fixup.error ?? "unknown error";
+        console.error(
+          `[startup] Schema fix-up FAILED — ${fixup.column} was not changed to ${fixup.to}; ` +
+            `the next start tries again: ${error}`,
+        );
+        captureError(new Error(`Schema fix-up failed: ${fixup.column}: ${error}`), {
+          source: "boot-migrate.fixup",
+          column: fixup.column,
+        });
+      }
+    }
   } catch (e) {
     // Never let a migration error crash boot — log + alert and continue.
     console.error("[startup] Boot migration threw — continuing without it", e);

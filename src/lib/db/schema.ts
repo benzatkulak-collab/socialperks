@@ -682,13 +682,17 @@ export const SCHEMA = {
 
   business_subscriptions: {
     columns: {
-      // NOTE: id + business_id are varchar, NOT uuid, and there is no FK to
-      // businesses(id). Real signed-up businesses have non-uuid ids (e.g.
-      // "biz_usr_…") that live in auth_users, not the seeded `businesses`
-      // table — a uuid column or FK would reject every real INSERT. Matches
-      // migration v5 (add_billing_tables) and monthly_usage.business_id.
+      // NOTE: business_id is text, NOT uuid, and there is no FK to
+      // businesses(id). Real business ids are text (biz_usr_…) and live in
+      // auth_users, not the seeded `businesses` table — a uuid column or FK
+      // rejects every real INSERT. Production's column was a uuid with a
+      // foreign key to businesses (its first schema, 2026-05-29) until
+      // changeBusinessSubscriptionsBusinessIdToText (migrate.ts) changed it; a
+      // varchar(100) column, which this schema made from 2026-05-31, is left
+      // as it is. id is varchar(100) here and a uuid in production; the app
+      // writes crypto.randomUUID(), which fits both.
       id: { type: "varchar(100)", nullable: false },
-      business_id: { type: "varchar(100)", nullable: false },
+      business_id: { type: "text", nullable: false },
       stripe_customer_id: { type: "varchar(100)", nullable: false },
       stripe_subscription_id: { type: "varchar(100)", nullable: false },
       plan: { type: "varchar(50)", nullable: false }, // starter | professional | enterprise

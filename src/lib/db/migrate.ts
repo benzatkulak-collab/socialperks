@@ -624,6 +624,158 @@ export async function changeApiKeysBusinessIdToText(conn: DatabaseConnection = d
   await conn.query(API_KEYS_BUSINESS_ID_TO_TEXT);
 }
 
+/**
+ * business_subscriptions.business_id was a uuid with a foreign key to
+ * businesses: production's first schema (2026-05-29) made it so, and CREATE
+ * TABLE IF NOT EXISTS never changed it. Business ids are text (biz_<user id>),
+ * so Postgres refused every subscription the Stripe webhook tried to store
+ * ("invalid input syntax for type uuid"), the webhook answered 500, and no
+ * paid checkout was stored. This changes the column to text in place, as
+ * API_KEYS_BUSINESS_ID_TO_TEXT does for api_keys: under a lock on the table
+ * (waiting 5 seconds at most), checked again under it, its foreign keys on
+ * the column dropped and its row-security policies re-created as they were.
+ * Whether it changed the column is left in socialperks.business_id_changed,
+ * for the statement after it, in the same transaction, to read.
+ *
+ * It does nothing where the column is not a uuid (a new database gets text; a
+ * varchar(100) column stays as it is) or where the table does not exist yet.
+ */
+const BUSINESS_SUBSCRIPTIONS_BUSINESS_ID_TO_TEXT = `
+DO $business_subscriptions_business_id$
+DECLARE
+  fk_name text;
+  pol record;
+  policy_names text[] := ARRAY[]::text[];
+  policy_ddl text[] := ARRAY[]::text[];
+  stmt text;
+BEGIN
+  PERFORM set_config('socialperks.business_id_changed', 'no', true);
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_attribute
+     WHERE attrelid = to_regclass('business_subscriptions') AND attname = 'business_id'
+       AND NOT attisdropped AND atttypid = 'uuid'::regtype
+  ) THEN
+    RETURN;
+  END IF;
+
+  PERFORM set_config('lock_timeout', '5s', true);
+  LOCK TABLE business_subscriptions IN ACCESS EXCLUSIVE MODE;
+
+  -- Again, under the lock: another instance may have changed it while this one waited.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_attribute
+     WHERE attrelid = 'business_subscriptions'::regclass AND attname = 'business_id'
+       AND NOT attisdropped AND atttypid = 'uuid'::regtype
+  ) THEN
+    RETURN;
+  END IF;
+
+  FOR fk_name IN
+    SELECT con.conname
+      FROM pg_constraint con
+      JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = ANY (con.conkey)
+     WHERE con.conrelid = 'business_subscriptions'::regclass AND con.contype = 'f' AND att.attname = 'business_id'
+  LOOP
+    EXECUTE format('ALTER TABLE business_subscriptions DROP CONSTRAINT %I', fk_name);
+  END LOOP;
+
+  FOR pol IN
+    SELECT policyname, permissive, roles, cmd, qual, with_check
+      FROM pg_policies
+     WHERE schemaname = current_schema() AND tablename = 'business_subscriptions'
+  LOOP
+    policy_names := policy_names || pol.policyname::text;
+    policy_ddl := policy_ddl || format(
+      'CREATE POLICY %I ON business_subscriptions AS %s FOR %s TO %s%s%s',
+      pol.policyname, pol.permissive, pol.cmd,
+      (SELECT string_agg(CASE WHEN r = 'public' THEN 'PUBLIC' ELSE quote_ident(r) END, ', ')
+         FROM unnest(pol.roles) AS r),
+      CASE WHEN pol.qual IS NULL THEN '' ELSE ' USING (' || pol.qual || ')' END,
+      CASE WHEN pol.with_check IS NULL THEN '' ELSE ' WITH CHECK (' || pol.with_check || ')' END);
+  END LOOP;
+
+  FOREACH stmt IN ARRAY policy_names LOOP
+    EXECUTE format('DROP POLICY %I ON business_subscriptions', stmt);
+  END LOOP;
+
+  ALTER TABLE business_subscriptions ALTER COLUMN business_id TYPE text USING business_id::text;
+
+  FOREACH stmt IN ARRAY policy_ddl LOOP
+    EXECUTE stmt;
+  END LOOP;
+
+  PERFORM set_config('socialperks.business_id_changed', 'yes', true);
+END
+$business_subscriptions_business_id$;
+`;
+
+/** The one catalog read every start makes: is business_subscriptions.business_id still a uuid? */
+const BUSINESS_SUBSCRIPTIONS_BUSINESS_ID_IS_UUID = `
+SELECT 1 AS is_uuid FROM pg_attribute
+ WHERE attrelid = to_regclass('business_subscriptions') AND attname = 'business_id'
+   AND NOT attisdropped AND atttypid = 'uuid'::regtype`;
+
+/** What a start-up fix-up did to one column. */
+export interface FixupOutcome {
+  /** The column, as table.column. */
+  column: string;
+  /**
+   * not-needed: the column is not a uuid (or its table does not exist yet).
+   * changed: this call changed it. failed: it could not be changed and is as
+   * it was; `error` says why, and the next start tries again.
+   */
+  status: "not-needed" | "changed" | "failed";
+  /** The type it was changed to, or would have been. */
+  to?: string;
+  error?: string;
+}
+
+/**
+ * Change business_subscriptions.business_id from uuid to text (see
+ * BUSINESS_SUBSCRIPTIONS_BUSINESS_ID_TO_TEXT). Never throws: a failure comes
+ * back as a "failed" outcome.
+ *
+ * Unlike changeApiKeysBusinessIdToText, it runs on every start, before the
+ * schema check, and a failure never stops the migration:
+ * - Every start until it has succeeded, whether or not the schema is already
+ *   recorded: a start that could not change the column leaves it to the next
+ *   one, not to the next release. Once the column is text, a start costs only
+ *   the one catalog read, which finds nothing to do.
+ * - Never fatal: a lock wait past 5 seconds, a role that does not own the
+ *   table, or a view or rule on the column would otherwise hold back the
+ *   release's whole schema over one column. The failure is returned for the
+ *   caller to report (the boot log prints it and sends it to captureError).
+ * The change runs in a transaction of its own, READ COMMITTED, so its check
+ * under the lock sees another instance's change, and a change that fails
+ * leaves nothing half done (a dropped foreign key comes back).
+ */
+export async function changeBusinessSubscriptionsBusinessIdToText(
+  conn: DatabaseConnection = db,
+): Promise<FixupOutcome> {
+  const column = "business_subscriptions.business_id";
+  if (conn instanceof InMemoryConnection) return { column, status: "not-needed" };
+  let tx: TransactionClient | undefined;
+  try {
+    const found = await conn.query(BUSINESS_SUBSCRIPTIONS_BUSINESS_ID_IS_UUID);
+    if (found.rows.length === 0) return { column, status: "not-needed" };
+
+    tx = await conn.transaction("read_committed");
+    await tx.query(BUSINESS_SUBSCRIPTIONS_BUSINESS_ID_TO_TEXT);
+    const { rows } = await tx.query<{ changed: string | null }>(
+      "SELECT current_setting('socialperks.business_id_changed', true) AS changed",
+    );
+    await tx.commit();
+    tx = undefined;
+    return rows[0]?.changed === "yes"
+      ? { column, status: "changed", to: "text" }
+      : { column, status: "not-needed" };
+  } catch (err) {
+    if (tx) await tx.rollback().catch(() => {});
+    return { column, status: "failed", to: "text", error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 export interface MigrationResult {
@@ -635,6 +787,12 @@ export interface MigrationResult {
   durationMs: number;
   skipped: boolean;
   error?: string;
+  /**
+   * What the start-up fix-ups did (changeBusinessSubscriptionsBusinessIdToText).
+   * They never make `success` false: a failed one is listed here for the
+   * caller to report, and runs again on the next start.
+   */
+  fixups?: FixupOutcome[];
 }
 
 /**
@@ -658,9 +816,14 @@ export async function runMigrations(
     0,
   );
   const start = performance.now();
+  let fixups: FixupOutcome[] = [];
 
   try {
     await ensureTrackingTable(conn);
+
+    // Every start, before the schema check, and never fatal, unlike the
+    // api_keys change below (see changeBusinessSubscriptionsBusinessIdToText).
+    fixups = [await changeBusinessSubscriptionsBusinessIdToText(conn)];
 
     // Check if already applied
     const alreadyApplied = await isSchemaApplied(conn, migrationName);
@@ -673,6 +836,7 @@ export async function runMigrations(
         indexesCreated: 0,
         durationMs: Math.round(performance.now() - start),
         skipped: true,
+        fixups,
       };
     }
 
@@ -702,6 +866,7 @@ export async function runMigrations(
         indexesCreated: totalIndexes,
         durationMs: Math.round(performance.now() - start),
         skipped: false,
+        fixups,
       };
     }
 
@@ -728,6 +893,7 @@ export async function runMigrations(
         indexesCreated: totalIndexes,
         durationMs,
         skipped: false,
+        fixups,
       };
     } catch (err) {
       await tx.rollback();
@@ -744,6 +910,7 @@ export async function runMigrations(
       durationMs,
       skipped: false,
       error: err instanceof Error ? err.message : String(err),
+      fixups,
     };
   }
 }
