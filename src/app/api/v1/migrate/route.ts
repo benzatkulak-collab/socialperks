@@ -10,6 +10,7 @@
 
 import crypto from "crypto";
 import type { NextRequest } from "next/server";
+import { NextResponse } from "next/server";
 import { ok, err, rateLimit, withTiming } from "../_shared";
 import {
   runMigrations,
@@ -60,12 +61,16 @@ export const POST = withTiming(async (req: NextRequest) => {
 
   const result = await runMigrations();
 
-  if (!result.success) {
-    return err("MIGRATION_FAILED", result.error ?? "Unknown error", 500);
-  }
-
-  // What the start-up fix-ups did; a failed one does not fail the migration.
+  // What the start-up fix-ups did. They run before the schema step and a
+  // failed one does not fail the migration, so every answer says what they
+  // did (data.fixups), a failed schema step's too.
   const fixups = result.fixups ?? [];
+
+  if (!result.success) {
+    const failed = err("MIGRATION_FAILED", result.error ?? "Unknown error", 500);
+    const body = (await failed.json()) as Record<string, unknown>;
+    return NextResponse.json({ ...body, data: { fixups } }, { status: failed.status, headers: failed.headers });
+  }
 
   if (result.skipped) {
     return ok({
