@@ -166,6 +166,57 @@ describe("acquisition agent — per-run send cap", () => {
   });
 });
 
+describe("acquisition agent — decision meta fields", () => {
+  it("populates meta correctly so admins can audit dry-run decisions accurately", async () => {
+    LEADS = [hotLead(0)];
+    const decisions = await run(false, 25);
+
+    expect(decisions).toHaveLength(1);
+    const d = decisions[0];
+    expect(d.meta).toMatchObject({
+      businessName: "Shop 0",
+      city: "Portland",
+      vertical: "coffee_shops",
+      referred: true,
+      ageDays: 5,
+    });
+  });
+
+  it("sets meta.referred:false when referrer is absent", async () => {
+    LEADS = [
+      {
+        email: "noreferrer@example.com",
+        business_name: null,
+        city: null,
+        vertical: "restaurants",
+        referrer: null,
+        created_at: new Date(NOW.getTime() - 2 * 86_400_000).toISOString(),
+      },
+    ];
+    const decisions = await run(false, 25);
+    expect(decisions[0].meta).toMatchObject({ referred: false, ageDays: 2 });
+  });
+
+  it("sets meta.referred:false for a whitespace-only referrer (matches scoreLead behaviour)", async () => {
+    // scoreLead strips whitespace before giving +0.30; the meta flag must agree
+    // so an admin doesn't see referred:true on a lead whose score has no bonus.
+    LEADS = [
+      {
+        email: "ws@example.com",
+        business_name: null,
+        city: null,
+        vertical: "restaurants",
+        referrer: "   ",
+        created_at: new Date(NOW.getTime() - 2 * 86_400_000).toISOString(),
+      },
+    ];
+    const decisions = await run(false, 25);
+    expect(decisions[0].meta).toMatchObject({ referred: false });
+    // And the score must stay at the base 0.30 (no referral bonus added).
+    expect(decisions[0].confidence).toBeCloseTo(0.3);
+  });
+});
+
 describe("acquisition agent — outbound copy compliance", () => {
   it("never offers a perk for a review (Google/Yelp/TripAdvisor reviews are banned)", async () => {
     LEADS = [hotLead(0)];
