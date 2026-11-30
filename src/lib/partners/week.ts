@@ -42,6 +42,11 @@ const GRANT = (businessIdExpr: string) =>
 
 // Business name (one auth_users row, oldest first) and plan (first active or
 // trialing subscription, as getBusinessPlan decides; else none, read as free).
+// business_id is compared as text on both sides here. Production's
+// business_subscriptions.business_id is a uuid (its first schema, of
+// 2026-05-29, made it one; CREATE TABLE IF NOT EXISTS never changed it), where
+// a new database has varchar(100); auth_users.business_id is a varchar, and
+// Postgres has no uuid = varchar. As text, the query is right on both shapes.
 const BUSINESSES_SQL = `
   select distinct on (u.business_id)
     u.business_id as business_id, u.name as name,
@@ -51,10 +56,10 @@ const BUSINESSES_SQL = `
   ${GRANT("u.business_id")}
   left join lateral (
     select bs.plan, bs.status from business_subscriptions bs
-    where bs.business_id = u.business_id and bs.status in ('active', 'trialing')
+    where bs.business_id::text = u.business_id::text and bs.status in ('active', 'trialing')
     order by bs.created_at limit 1
   ) s on true
-  left join monthly_usage mu on mu.business_id = u.business_id and mu.month = $3
+  left join monthly_usage mu on mu.business_id::text = u.business_id::text and mu.month = $3
   order by u.business_id, u.created_at`;
 
 const CAMPAIGNS_SQL = `
