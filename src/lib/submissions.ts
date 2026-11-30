@@ -115,6 +115,13 @@ export interface SubmissionResult {
   success: boolean;
   data?: Submission;
   error?: { code: string; message: string };
+  /**
+   * On success, settles once the submission's row in Postgres is written
+   * (never rejects: a failed write is captured). Await it before answering:
+   * reviewers on other instances read that row, and on Netlify a write still
+   * running when the answer is sent may never reach Postgres.
+   */
+  saved?: Promise<void>;
 }
 
 export interface ReviewResult {
@@ -302,8 +309,8 @@ export function createSubmission(
   addToIndex(userSubmissions, userId, submission.id);
   addToIndex(campaignSubmissions, campaignId, submission.id);
 
-  // Phase 12: durable write-through. Best-effort.
-  void persistSubmission({
+  // Phase 12: durable write-through. Best-effort; the caller awaits `saved`.
+  const saved = persistSubmission({
     id: submission.id,
     campaignId: submission.campaignId,
     userId: submission.userId,
@@ -331,7 +338,7 @@ export function createSubmission(
     }
   }
 
-  return { success: true, data: submission };
+  return { success: true, data: submission, saved };
 }
 
 // ─── Review Submission ───────────────────────────────────────────────────────
@@ -545,18 +552,25 @@ export function getSubmissions(
 
 // ─── Expire Stale Submissions ────────────────────────────────────────────────
 
+/**
+ * Expire pending submissions older than maxAgeDays. `saved` settles once
+ * every expired row is written (never rejects): await it before answering,
+ * as with createSubmission's. Nothing calls this today.
+ */
 export function expireStaleSubmissions(maxAgeDays = 30): {
   expired: number;
   ids: string[];
+  saved: Promise<void>;
 } {
   if (maxAgeDays < 1) {
-    return { expired: 0, ids: [] };
+    return { expired: 0, ids: [], saved: Promise.resolve() };
   }
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - maxAgeDays);
   const cutoffTime = cutoff.getTime();
 
   const expiredIds: string[] = [];
+  const writes: Promise<void>[] = [];
 
   for (const [id, submission] of submissions) {
     if (
@@ -569,12 +583,12 @@ export function expireStaleSubmissions(maxAgeDays = 30): {
         reviewNote: `Auto-expired after ${maxAgeDays} days without review`,
       };
       submissions.set(id, expired);
-      void persistSubmission(expired); // best-effort durable write-through
+      writes.push(persistSubmission(expired)); // best-effort durable write-through
       expiredIds.push(id);
     }
   }
 
-  return { expired: expiredIds.length, ids: expiredIds };
+  return { expired: expiredIds.length, ids: expiredIds, saved: Promise.all(writes).then(() => undefined) };
 }
 
 // ─── Calculate Perk Value ────────────────────────────────────────────────────

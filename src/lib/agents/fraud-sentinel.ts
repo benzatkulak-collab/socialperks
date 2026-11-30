@@ -95,7 +95,7 @@ async function suspendUser(userId: string, reason: string): Promise<boolean> {
     const mod = await import("@/lib/auth/user-store");
     const user = mod.getUserById(userId);
     if (!user) return false;
-    mod.updateUser(user.email, {
+    await mod.updateUser(user.email, {
       suspendedAt: new Date().toISOString(),
       suspensionReason: `[auto] ${reason}`,
     });

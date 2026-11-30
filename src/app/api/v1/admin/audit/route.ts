@@ -32,7 +32,7 @@ export const GET = withTiming(async (req: NextRequest) => {
   // audit log includes api-key lifecycle events; an api-key reading
   // its own creation event is a privilege escalation pattern).
   if (user.role !== "admin") {
-    audit({
+    await audit({
       action: "tenant.access_denied",
       actor: `user:${user.id}`,
       businessId: user.businessId,
@@ -60,7 +60,7 @@ export const GET = withTiming(async (req: NextRequest) => {
 
   // Self-audit: log the read so we have a trail of who looked at the
   // audit log. The reader can see this entry too — that's the point.
-  audit({
+  await audit({
     action: "admin.audit_read",
     actor: `user:${user.id}`,
     businessId: user.businessId,

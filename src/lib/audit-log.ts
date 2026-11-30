@@ -15,10 +15,13 @@
  * Storage strategy mirrors webhook-dedup.ts: write-through to Postgres
  * when DATABASE_URL is set, in-memory ring buffer for dev/CI.
  *
- * Calls are fire-and-forget by design — audit logging must NEVER fail
+ * audit() never throws and never rejects — audit logging must NEVER fail
  * the operation it's auditing. A swallowed log is a security hole, but
  * a thrown audit error is a worse security hole because it kills the
- * operation and leaves state half-mutated.
+ * operation and leaves state half-mutated. Its promise resolves once the
+ * Postgres row's write has finished: route handlers await it before
+ * answering, since on Netlify a write still running when the answer is
+ * sent may never reach Postgres.
  */
 
 import { db, InMemoryConnection } from "./db/connection";
@@ -103,9 +106,11 @@ const _ringBuffer: Array<AuditEntry & { timestamp: string }> = [];
 const _ringBufferMax = 1000;
 
 /**
- * Record an audit entry. Fire-and-forget; never throws.
+ * Record an audit entry. Never throws, and the promise never rejects: a
+ * failed write is logged. Await it in a route handler before answering (see
+ * the header).
  */
-export function audit(entry: AuditEntry): void {
+export function audit(entry: AuditEntry): Promise<void> {
   const stamped = { ...entry, timestamp: new Date().toISOString() };
 
   // Always emit a structured log line (visible in Vercel runtime logs).
@@ -120,12 +125,11 @@ export function audit(entry: AuditEntry): void {
   _ringBuffer.push(stamped);
   if (_ringBuffer.length > _ringBufferMax) _ringBuffer.shift();
 
-  // Best-effort write-through to Postgres. Fire-and-forget.
-  if (usingDb) {
-    void persistAuditEntry(stamped).catch((e) => {
-      console.error("[audit] db write failed:", e instanceof Error ? e.message : e);
-    });
-  }
+  // Best-effort write-through to Postgres; the caller awaits it.
+  if (!usingDb) return Promise.resolve();
+  return persistAuditEntry(stamped).catch((e) => {
+    console.error("[audit] db write failed:", e instanceof Error ? e.message : e);
+  });
 }
 
 async function persistAuditEntry(entry: AuditEntry & { timestamp: string }): Promise<void> {

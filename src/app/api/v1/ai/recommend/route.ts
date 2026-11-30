@@ -90,7 +90,7 @@ export const POST = withTiming(async (req: NextRequest) => {
   };
 
   const recommendations = getRecommendations(input);
-  recordAiUse(user);
+  await recordAiUse(user);
 
   return ok({
     recommendations,

@@ -65,12 +65,13 @@ class AgentRegistry {
     return { agent, state };
   }
 
-  setMode(id: string, mode: AgentMode, actor: string): boolean {
+  /** Resolves once the change's audit row is written: await it before answering. */
+  async setMode(id: string, mode: AgentMode, actor: string): Promise<boolean> {
     const state = this.state.get(id);
     if (!state) return false;
     const prev = state.mode;
     state.mode = mode;
-    audit({
+    await audit({
       action: mode === "off" ? "admin.agent.disabled" : "admin.agent.enabled",
       actor,
       resourceId: `agent:${id}`,
@@ -80,12 +81,13 @@ class AgentRegistry {
     return true;
   }
 
-  setConfig(id: string, config: AgentConfigValues, actor: string): boolean {
+  /** Resolves once the change's audit row is written: await it before answering. */
+  async setConfig(id: string, config: AgentConfigValues, actor: string): Promise<boolean> {
     const state = this.state.get(id);
     if (!state) return false;
     const prev = state.config;
     state.config = config;
-    audit({
+    await audit({
       action: "admin.agent.config_changed",
       actor,
       resourceId: `agent:${id}`,
@@ -111,7 +113,7 @@ class AgentRegistry {
     }
 
     if (opts.actor) {
-      audit({
+      await audit({
         action: "admin.agent.manual_run",
         actor: opts.actor,
         resourceId: `agent:${id}`,
@@ -139,7 +141,7 @@ class AgentRegistry {
     } catch (e) {
       errored = true;
       errorMsg = e instanceof Error ? e.message : String(e);
-      audit({
+      await audit({
         action: "agent.error",
         actor: `agent:${id}`,
         ok: false,
@@ -164,10 +166,12 @@ class AgentRegistry {
     state.status = errored ? "errored" : "idle";
 
     // Push to recent decisions ring buffer.
+    const decisionsAudited: Promise<void>[] = [];
     for (const d of decisions) {
       state.recentDecisions.unshift({ ...d, runAt: finishedAt.toISOString() });
-      // Audit every decision so we have a permanent record.
-      audit({
+      // Audit every decision so we have a permanent record. The rows are
+      // written together and waited for below, before the run reports.
+      decisionsAudited.push(audit({
         action: "agent.decision",
         actor: `agent:${id}`,
         resourceId: d.targetId,
@@ -179,11 +183,12 @@ class AgentRegistry {
           reason: d.reason,
           ...d.meta,
         },
-      });
+      }));
     }
     if (state.recentDecisions.length > this.maxRecentDecisions) {
       state.recentDecisions = state.recentDecisions.slice(0, this.maxRecentDecisions);
     }
+    await Promise.all(decisionsAudited);
 
     return report;
   }

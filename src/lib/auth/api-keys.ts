@@ -582,8 +582,10 @@ export function createApiKey(args: {
   expiresAt?: Date | null;
 }): NewApiKey {
   const created = generateApiKey(args);
-  const saved = persistApiKey(created).then((ok) => {
-    audit({
+  // `saved` settles after the audit row too, so a route that waits for it
+  // answers only once both are written.
+  const saved = persistApiKey(created).then(async (ok) => {
+    await audit({
       action: "api_key.created",
       actor: `business:${args.businessId}`,
       businessId: args.businessId,
@@ -674,7 +676,7 @@ export async function revokeApiKey(args: { id: string; businessId: string }): Pr
     if (!row) return false;
     store.put(fromRow(row, Date.now(), store.get(id)));
   }
-  audit({
+  await audit({
     action: "api_key.revoked",
     actor: `business:${args.businessId}`,
     businessId: args.businessId,

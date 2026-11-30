@@ -70,7 +70,7 @@ export const POST = withTiming(async (req: NextRequest) => {
     return err("INVALID_GRANT", "code is invalid, already used, or expired.", 400);
   }
 
-  audit({
+  await audit({
     action: "agent_auth.token_exchanged",
     actor: `agent:${entry.agentName}`,
     businessId: entry.businessId,

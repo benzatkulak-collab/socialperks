@@ -116,7 +116,7 @@ export const POST = withTiming(async (req: NextRequest) => {
   // Prevent admin-to-admin impersonation — defense in depth against the
   // pattern where compromising one admin gains access to all.
   if (target.role === "admin") {
-    audit({
+    await audit({
       action: "admin.user.impersonated",
       actor: `user:${user.id}`,
       resourceId: `user:${target.id}`,
@@ -141,7 +141,7 @@ export const POST = withTiming(async (req: NextRequest) => {
     user.email
   );
 
-  audit({
+  await audit({
     action: "admin.user.impersonated",
     actor: `user:${user.id}`,
     businessId: target.businessId,
@@ -176,7 +176,7 @@ export const DELETE = withTiming(async (req: NextRequest) => {
   if (backref) {
     try {
       const parsed = JSON.parse(decodeURIComponent(backref));
-      audit({
+      await audit({
         action: "admin.user.impersonation_ended",
         actor: `user:${parsed.id}`,
         ok: true,

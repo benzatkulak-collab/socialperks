@@ -11,7 +11,7 @@
  *   const limited = enforceAiLimit(user);
  *   if (limited) return limited;
  *   // ... do AI work ...
- *   recordAiUse(user);
+ *   await recordAiUse(user);
  */
 
 import { NextResponse } from "next/server";
@@ -59,10 +59,10 @@ export async function enforceAiLimit(user: AuthUser): Promise<NextResponse | nul
 
 /**
  * Increment the AI usage counter for this caller. Call on the success
- * path, after the AI work completes. Idempotent if called multiple
- * times — each call adds 1.
+ * path, after the AI work completes, and await it before answering (see
+ * recordAiGeneration). Not idempotent: each call adds 1.
  */
-export function recordAiUse(user: AuthUser): void {
+export function recordAiUse(user: AuthUser): Promise<void> {
   const businessId = user.businessId ?? user.id;
-  recordAiGeneration(businessId);
+  return recordAiGeneration(businessId);
 }

@@ -256,7 +256,7 @@ export const GET = withTiming(async (req: NextRequest) => {
   if (user instanceof Response) return user;
 
   if (user.role !== "admin") {
-    audit({
+    await audit({
       action: "tenant.access_denied",
       actor: `user:${user.id}`,
       businessId: user.businessId ?? undefined,
@@ -273,7 +273,7 @@ export const GET = withTiming(async (req: NextRequest) => {
   const activationFunnel = getActivationFunnel(signups.total, planMix);
   const recentActivity = await getRecentActivity();
 
-  audit({
+  await audit({
     action: "admin.founder_overview_read",
     actor: `user:${user.id}`,
     ok: true,

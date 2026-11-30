@@ -104,7 +104,7 @@ export const POST = withTiming(async (req: NextRequest) => {
   };
 
   const plan = marketingAgent.generatePlan(profile);
-  recordAiUse(user);
+  await recordAiUse(user);
 
   return ok({
     plan,

@@ -107,8 +107,9 @@ export const POST = withTiming(async (req: NextRequest) => {
 
   let suggestions = generateCampaigns(options);
 
-  // Record usage after successful generation
-  recordAiGeneration(businessId);
+  // Record usage after successful generation. Awaited before answering, so
+  // the monthly limit sees it on every instance (see recordAiGeneration).
+  await recordAiGeneration(businessId);
 
   // Apply category exclusions
   if (body.excludeCategories && body.excludeCategories.length > 0) {

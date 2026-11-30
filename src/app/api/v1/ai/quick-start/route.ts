@@ -79,7 +79,7 @@ export const POST = withTiming(async (req: NextRequest) => {
     );
   }
 
-  recordAiUse(user);
+  await recordAiUse(user);
   return ok({
     recommendation,
     businessType: body.businessType,

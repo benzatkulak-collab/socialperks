@@ -86,7 +86,7 @@ export const POST = withTiming(async (req: NextRequest) => {
     // so other instances see it. Awaited before answering: see persistLifecycle.
     await persistLifecycle(updated!);
 
-    audit({
+    await audit({
       action: "auth.role_changed", // closest existing enum — admin force action on resource
       actor: `user:${user.id}`,
       businessId: lifecycle.businessId,
