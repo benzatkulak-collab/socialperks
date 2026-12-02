@@ -8,6 +8,7 @@ import { Stat } from "@/components/ui/stat";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AdminPageContainer, AdminPageHeader } from "@/components/admin/admin-page-header";
 import { apiFetch } from "@/lib/api/csrf-fetch";
+import { useLivePoll } from "@/components/admin/use-live-poll";
 
 interface SystemMetrics {
   status: "ok" | "degraded";
@@ -57,9 +58,11 @@ export default function AdminSystemPage() {
 
   useEffect(() => {
     fetchData();
-    const id = setInterval(fetchData, 10_000); // poll every 10s for live feel
-    return () => clearInterval(id);
   }, [fetchData]);
+
+  // Each refresh runs a server function, and on Netlify Free that spends
+  // credits. So refresh once a minute, and not while the tab is hidden.
+  useLivePoll(fetchData, 60_000);
 
   return (
     <AdminPageContainer>

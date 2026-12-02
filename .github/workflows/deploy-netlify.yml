@@ -6,6 +6,16 @@
 # deploys a month before the whole site pauses. Run this from
 # Actions → "Deploy to Netlify" → Run workflow when main should go live.
 #
+# Each production deploy costs 15 of the month's 300 credits, so this
+# workflow won't send a commit it has already sent. Of the first 14
+# deploys (Nov 24 to Nov 30, 2026), 4 resent a commit that was already
+# live, two of them started 10 seconds apart. To send the same commit
+# again on purpose, tick "force": after changing an environment
+# variable on Netlify (it only takes effect on the next deploy), or
+# when the earlier build failed on Netlify's side. If a deploy breaks
+# the site, roll back in Netlify → Deploys instead: a rollback costs no
+# credits.
+#
 # Needs, in GitHub → Settings → Secrets and variables → Actions:
 #   secret  NETLIFY_BUILD_HOOK_URL   Netlify → Project configuration →
 #                                    Build & deploy → Build hooks → main
@@ -15,15 +25,51 @@ name: Deploy to Netlify
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Deploy even if this commit was already sent (costs 15 credits)"
+        type: boolean
+        default: false
 
-permissions: {}
+# Two runs started together queue one behind the other, so the second
+# sees the first one's result and skips.
+concurrency:
+  group: deploy-netlify
+  cancel-in-progress: false
+
+permissions:
+  actions: read
 
 jobs:
   deploy:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Skip a commit that was already sent
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [ "$FORCE" = "true" ]; then
+            echo "force is ticked, deploying $SHA."
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          earlier=$(gh api "repos/$REPO/actions/workflows/deploy-netlify.yml/runs?head_sha=$SHA&status=success&per_page=100" \
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID)] | length")
+          if [ "$earlier" -gt 0 ]; then
+            echo "::notice::Commit $SHA was already sent to Netlify, so this run deploys nothing and spends no credits. To send it again on purpose, run it with force ticked."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Trigger the Netlify build hook
+        if: steps.check.outputs.deploy == 'true'
         env:
           HOOK: ${{ secrets.NETLIFY_BUILD_HOOK_URL }}
         run: |

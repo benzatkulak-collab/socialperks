@@ -8,7 +8,7 @@
  * "admin required" notice if it sees a 403, so non-admins don't get
  * a confusing blank page.
  *
- * Refreshes every 60s automatically. Page is robots: noindex
+ * Refreshes every 60s while the tab is in view. Page is robots: noindex
  * (inherited from the admin layout).
  */
 
@@ -18,6 +18,7 @@ import { Stat } from "@/components/ui/stat";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { apiFetch } from "@/lib/api/csrf-fetch";
+import { useLivePoll } from "@/components/admin/use-live-poll";
 
 interface ActivityEvent {
   type: "signup" | "campaign_launched" | "subscription_started" | "subscription_canceled";
@@ -93,14 +94,12 @@ export default function FounderDashboard() {
   useEffect(() => {
     const ac = new AbortController();
     load(ac.signal);
-    const interval = setInterval(() => {
-      load(); // unbatched refresh; abort isn't needed for the timer call
-    }, 60_000);
-    return () => {
-      ac.abort();
-      clearInterval(interval);
-    };
+    return () => ac.abort();
   }, [load]);
+
+  // Refresh once a minute while the tab is in view. Each refresh runs a
+  // server function, which spends credits on Netlify Free.
+  useLivePoll(load, 60_000);
 
   if (error) {
     return (

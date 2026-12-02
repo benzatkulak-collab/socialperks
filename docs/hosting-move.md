@@ -11,7 +11,13 @@
 >   first one, a build-hook run, and commits whose message has `[deploy]`.
 >   To ship `main`: Actions → **Deploy to Netlify** → Run workflow (needs
 >   secret `NETLIFY_BUILD_HOOK_URL`, from Netlify → Build & deploy → Build
->   hooks). Deploy previews are skipped; CI builds PRs.
+>   hooks). Deploy previews are skipped; CI builds PRs. The workflow won't
+>   send a commit it already sent (4 of the first 14 deploys did, 60
+>   credits); tick **force** to resend one on purpose, e.g. after changing
+>   an environment variable. If a deploy breaks the site, roll back in
+>   Netlify → Deploys: a rollback costs no credits. Admin pages poll the
+>   server, and each poll spends credits, so none polls while its tab is
+>   hidden (`useLivePoll`), and System and Founder poll once a minute.
 > - **Setup** (Netlify UI, "Import from Git"): pick "Configure manually",
 >   base directory `/`, build `npm run build`, publish `.next`. Netlify's
 >   Next.js runtime (v5) handles `output: "standalone"`. Local check:
