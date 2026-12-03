@@ -149,6 +149,35 @@ describe("acquisition agent — per-run send cap", () => {
     expect(QUEUED.map((q) => q.to)).toEqual(["lead99@example.com"]);
   });
 
+  it("when capped, emails the highest-confidence lead regardless of creation order", async () => {
+    // The existing "spends cap on highest-confidence" case uses cold leads that
+    // are BELOW the threshold — so threshold-filtering alone explains why the
+    // hot lead wins, not confidence ordering. This fixture puts TWO leads both
+    // ABOVE threshold: a lower-scoring one (0.60, referred-only) that is older
+    // (first in DB's created_at ASC order) and a higher-scoring one (0.95,
+    // hotLead) that is newer (last in DB order). With cap=1, only one invite
+    // goes out. Without the sort-before-send fix the lower-scored lead would
+    // be emailed first; with the fix the highest-confidence one wins.
+    const lowerLead = {
+      email: "lower@example.com",
+      business_name: null,
+      city: null,
+      vertical: "other",   // non-ICP → 0.30 base + 0.30 referred = 0.60
+      referrer: "partner",
+      created_at: new Date(NOW.getTime() - 10 * 86_400_000).toISOString(), // older
+    };
+    const higherLead = {
+      ...hotLead(0),                                                         // 0.95
+      created_at: new Date(NOW.getTime() - 2 * 86_400_000).toISOString(),   // newer
+    };
+    LEADS = [lowerLead, higherLead]; // DB returns lower-score lead FIRST
+
+    await run(true, 1); // cap=1 — only one invite may go out
+
+    expect(QUEUED).toHaveLength(1);
+    expect(QUEUED[0].to).toBe("lead0@example.com"); // the HIGH-score lead
+  });
+
   it("emails nobody when every lead is below threshold", async () => {
     LEADS = Array.from({ length: 5 }, (_, i) => ({
       email: `cold${i}@example.com`,
