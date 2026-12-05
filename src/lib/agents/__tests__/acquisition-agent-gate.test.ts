@@ -166,6 +166,38 @@ describe("acquisition agent — per-run send cap", () => {
   });
 });
 
+describe("acquisition agent — threshold equality (run() level)", () => {
+  it("emails a lead whose confidence equals the threshold exactly (>= not >)", async () => {
+    // hotLead scores 0.95: base 0.30 + referral 0.30 + ICP 0.20 + named 0.10 + city 0.05.
+    // Setting threshold to exactly 0.95 means confidence >= threshold is barely true.
+    // A regression to `>` would flip this to false and suppress the email.
+    LEADS = [hotLead(0)];
+
+    const decisions = await acquisitionAgent.run({
+      live: true,
+      config: { threshold: 0.95, maxActionsPerRun: 5, custom: { maxAgeDays: 30 } },
+      now: NOW.toISOString(),
+    });
+
+    expect(QUEUED).toHaveLength(1);
+    expect(decisions[0].executed).toBe(true);
+  });
+
+  it("does NOT email a lead whose confidence is just below the threshold", async () => {
+    // Same lead at threshold 0.96 — confidence 0.95 < 0.96, so no send.
+    LEADS = [hotLead(0)];
+
+    const decisions = await acquisitionAgent.run({
+      live: true,
+      config: { threshold: 0.96, maxActionsPerRun: 5, custom: { maxAgeDays: 30 } },
+      now: NOW.toISOString(),
+    });
+
+    expect(QUEUED).toHaveLength(0);
+    expect(decisions[0].executed).toBe(false);
+  });
+});
+
 describe("acquisition agent — outbound copy compliance", () => {
   it("never offers a perk for a review (Google/Yelp/TripAdvisor reviews are banned)", async () => {
     LEADS = [hotLead(0)];
