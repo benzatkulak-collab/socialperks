@@ -149,6 +149,52 @@ describe("acquisition agent — per-run send cap", () => {
     expect(QUEUED.map((q) => q.to)).toEqual(["lead99@example.com"]);
   });
 
+  it("sorts above-threshold leads by confidence so the cap goes to the best candidates", async () => {
+    // All three leads clear the 0.55 threshold, but at different scores.
+    // The DB returns them oldest-first; without the confidence sort the cap
+    // would spend on low@ and mid@ (oldest). With the sort it spends on hot@
+    // and mid@ (highest scores). This test fails if the .sort() is removed.
+    //
+    // Scores (base 0.30, referred +0.30, city +0.05, ICP +0.20, business +0.10):
+    //   low@  → 0.30 + 0.30               = 0.60
+    //   mid@  → 0.30 + 0.30 + 0.05        = 0.65
+    //   hot@  → 0.30 + 0.30 + 0.20 + 0.10 + 0.05 = 0.95
+    const baseTime = NOW.getTime() - 5 * 86_400_000;
+    LEADS = [
+      {
+        email: "low@example.com",
+        business_name: null,
+        city: null,
+        vertical: "other",
+        referrer: "partner",
+        created_at: new Date(baseTime - 2 * 86_400_000).toISOString(),
+      },
+      {
+        email: "mid@example.com",
+        business_name: null,
+        city: "Portland",
+        vertical: "other",
+        referrer: "partner",
+        created_at: new Date(baseTime - 1 * 86_400_000).toISOString(),
+      },
+      {
+        email: "hot@example.com",
+        business_name: "Best Shop",
+        city: "Portland",
+        vertical: "coffee_shops",
+        referrer: "partner",
+        created_at: new Date(baseTime).toISOString(),
+      },
+    ];
+
+    await run(true, 2);
+
+    // Cap of 2 must go to the two highest-confidence leads, not the two oldest.
+    const sent = QUEUED.map((q) => q.to).sort();
+    expect(sent).toEqual(["hot@example.com", "mid@example.com"].sort());
+    expect(QUEUED.map((q) => q.to)).not.toContain("low@example.com");
+  });
+
   it("emails nobody when every lead is below threshold", async () => {
     LEADS = Array.from({ length: 5 }, (_, i) => ({
       email: `cold${i}@example.com`,
