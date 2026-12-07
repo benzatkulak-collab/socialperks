@@ -169,6 +169,35 @@ describe.skipIf(!SERVER)("agent sign-in on a real Postgres", () => {
     expect(await keysNamed(agentName)).toHaveLength(1);
   });
 
+  it("a commit the database refuses leaves no key and the code unused, and gives the connection back", async () => {
+    await direct.unsafe(`
+      CREATE FUNCTION refuse_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'refused at commit'; END $$;
+      CREATE CONSTRAINT TRIGGER refuse_claim_at_commit AFTER UPDATE ON agent_authorizations
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+        WHEN (NEW.agent_name = 'refused at commit') EXECUTE FUNCTION refuse_at_commit();
+    `);
+    const { code, agentName } = await approve(a, "refused at commit");
+    try {
+      // More times than an instance has connections (3): one not given back would show.
+      for (let attempt = 0; attempt < 4; attempt++) {
+        expect((await b.agentAuth.redeemAuthorization(code)).status).toBe("unavailable");
+      }
+      const row = await approvalRow(code);
+      expect(row.used_at).toBeNull();
+      expect(row.api_key_id).toBeNull();
+      expect(await keysNamed(agentName)).toHaveLength(0);
+    } finally {
+      await direct.unsafe(`
+        DROP TRIGGER refuse_claim_at_commit ON agent_authorizations;
+        DROP FUNCTION refuse_at_commit();
+      `);
+    }
+
+    expect((await b.agentAuth.redeemAuthorization(code)).status).toBe("issued");
+    expect(await keysNamed(agentName)).toHaveLength(1);
+  });
+
   it("stores the code's hash and what was approved, never the code or a key", async () => {
     const { code, agentName } = await approve(a);
     const redeemed = await b.agentAuth.redeemAuthorization(code);
