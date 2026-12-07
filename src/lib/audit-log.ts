@@ -25,6 +25,7 @@
  */
 
 import { db, InMemoryConnection } from "./db/connection";
+import { jsonbObject } from "./db/jsonb";
 
 const usingDb = !(db instanceof InMemoryConnection);
 
@@ -139,8 +140,10 @@ async function persistAuditEntry(entry: AuditEntry & { timestamp: string }): Pro
   // being audited.
   try {
     await db.query(
+      // meta goes in as JSON text cast to jsonb, or it is stored as a JSON
+      // string (see src/lib/db/jsonb.ts).
       `INSERT INTO audit_log (action, actor, business_id, resource_id, ok, ip, meta, occurred_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb, $8)`,
       [
         entry.action,
         entry.actor,
@@ -236,7 +239,7 @@ export async function queryAuditLog(q: AuditQuery): Promise<AuditQueryResult> {
       const rowsResult = await db.query<{
         action: string; actor: string; business_id: string | null;
         resource_id: string | null; ok: boolean; ip: string | null;
-        meta: Record<string, unknown> | null; occurred_at: string;
+        meta: unknown; occurred_at: string;
       }>(
         `SELECT action, actor, business_id, resource_id, ok, ip, meta, occurred_at
          FROM audit_log ${whereSql}
@@ -252,7 +255,8 @@ export async function queryAuditLog(q: AuditQuery): Promise<AuditQueryResult> {
           resourceId: r.resource_id,
           ok: r.ok,
           ip: r.ip ?? undefined,
-          meta: r.meta ?? undefined,
+          // An object, also from a row written as a JSON string before the fix.
+          meta: jsonbObject(r.meta) ?? undefined,
           timestamp: new Date(r.occurred_at).toISOString(),
         })),
         total,

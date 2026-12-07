@@ -7,8 +7,9 @@
  * Auth optional — anonymous feedback allowed but tagged. Rate-limited
  * strictly to prevent flooding.
  *
- * Persistence: in-memory by default; DB via `feedback_events` table
- * when DATABASE_URL set (mirrors waitlist pattern).
+ * Persistence: in-memory by default; with DATABASE_URL set, one row in
+ * analytics_events per feedback (type "feedback.<type>", entity_type
+ * "feedback", the row's own id as its entity id).
  */
 
 import type { NextRequest } from "next/server";
@@ -55,10 +56,17 @@ export async function POST(req: NextRequest) {
 
   if (usingDb) {
     try {
+      // data goes in as JSON text cast to jsonb, or it is stored as a JSON
+      // string (see src/lib/db/jsonb.ts). ip_address holds at most 50.
       await db.query(
-        `INSERT INTO analytics_events (event_type, properties, occurred_at)
-         VALUES ($1, $2, NOW())`,
-        [`feedback.${type}`, JSON.stringify({ score, message, ip, context: body.context ?? null })],
+        `INSERT INTO analytics_events (id, type, entity_id, entity_type, data, ip_address)
+         VALUES ($1, $2, $1, 'feedback', $3::text::jsonb, $4)`,
+        [
+          crypto.randomUUID(),
+          `feedback.${type}`,
+          JSON.stringify({ score, message, context: body.context ?? null }),
+          ip.slice(0, 50),
+        ],
       );
     } catch (e) {
       logger.warn("feedback DB write failed", { error: e instanceof Error ? e.message : String(e) });
