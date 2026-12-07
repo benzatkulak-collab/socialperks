@@ -73,6 +73,11 @@ const UUID = { type: "uuid", length: null };
 const NOT_NEEDED = [{ column: COLUMN, status: "not-needed" }];
 const CHANGED = [{ column: COLUMN, status: "changed", to: "text" }];
 
+/** What runMigrations reported for this column (the fix-ups now cover other tables' columns too). */
+function own(result: { fixups?: Array<{ column: string }> }) {
+  return (result.fixups ?? []).filter((f) => f.column === COLUMN);
+}
+
 let admin: postgres.Sql;
 let direct: postgres.Sql;
 const closers: Array<() => Promise<void>> = [];
@@ -235,7 +240,7 @@ describe.skipIf(!SERVER)("business_subscriptions.business_id on a real Postgres"
     const result = await migrate.runMigrations();
 
     expect(result).toMatchObject({ success: true, skipped: false });
-    expect(result.fixups).toEqual(NOT_NEEDED);
+    expect(own(result)).toEqual(NOT_NEEDED);
     expect(await businessIdType()).toEqual(TEXT);
   });
 
@@ -245,7 +250,7 @@ describe.skipIf(!SERVER)("business_subscriptions.business_id on a real Postgres"
 
     const result = await migrate.runMigrations();
 
-    expect(result.fixups).toEqual(NOT_NEEDED);
+    expect(own(result)).toEqual(NOT_NEEDED);
     expect(await businessIdType()).toEqual(VARCHAR_100);
   });
 
@@ -278,7 +283,7 @@ describe.skipIf(!SERVER)("business_subscriptions.business_id on a real Postgres"
     const result = await migrate.runMigrations();
 
     expect(result).toMatchObject({ success: true, skipped: true });
-    expect(result.fixups).toEqual(CHANGED);
+    expect(own(result)).toEqual(CHANGED);
     expect(await businessIdType()).toEqual(TEXT);
     expect(await businessIdForeignKeys()).toEqual([]);
     expect(await indexes()).toEqual(
@@ -314,7 +319,7 @@ describe.skipIf(!SERVER)("business_subscriptions.business_id on a real Postgres"
 
     expect(result).toMatchObject({ success: true, skipped: true });
     expect(result.error).toBeUndefined();
-    expect(result.fixups).toEqual(NOT_NEEDED);
+    expect(own(result)).toEqual(NOT_NEEDED);
     expect(await businessIdType()).toEqual(TEXT);
     expect(await businessIdForeignKeys()).toEqual([]);
     expect(await subscriptionRows()).toHaveLength(2);
@@ -363,7 +368,7 @@ describe.skipIf(!SERVER)("business_subscriptions.business_id on a real Postgres"
 
       expect(result).toMatchObject({ success: true, skipped: false });
       expect(await recordedMigrations()).toEqual([result.migrationName]);
-      expect(result.fixups).toEqual([
+      expect(own(result)).toEqual([
         {
           column: COLUMN,
           status: "failed",
@@ -379,7 +384,7 @@ describe.skipIf(!SERVER)("business_subscriptions.business_id on a real Postgres"
       const again = await next.migrate.runMigrations();
 
       expect(again).toMatchObject({ success: true, skipped: true });
-      expect(again.fixups).toEqual(CHANGED);
+      expect(own(again)).toEqual(CHANGED);
       expect(await businessIdType()).toEqual(TEXT);
     } finally {
       // Whatever happened above, the view goes: left behind, it would stop every
@@ -413,7 +418,7 @@ describe.skipIf(!SERVER)("business_subscriptions.business_id on a real Postgres"
 
       const result = await migrate.runMigrations();
 
-      expect(result.fixups).toEqual(CHANGED);
+      expect(own(result)).toEqual(CHANGED);
       expect(await businessIdType()).toEqual(TEXT);
       expect(await policies()).toEqual(policiesBefore);
       const [row] = await direct`

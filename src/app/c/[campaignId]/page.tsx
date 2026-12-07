@@ -4,12 +4,11 @@ import { notFound } from "next/navigation";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { loadLifecycleChecked } from "@/lib/campaign-state-machine/persist";
 import { getCampaignBusiness } from "@/lib/campaign-business";
-import { getUserByBusinessId, ensureUsersSeeded } from "@/lib/auth/user-store";
 import { PLATFORMS, findAction, findPlatform } from "@/lib/platforms";
 import { SubmitForm } from "./submit-form";
 import { ShareCampaign } from "@/components/campaign/share-campaign";
 import { SITE_URL } from "@/lib/seo";
-import { getOrCreateCode } from "@/lib/referrals/codes";
+import { ownerReferralCode } from "@/lib/referrals/owner-code";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -18,29 +17,6 @@ interface PageProps {
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
-
-/**
- * Resolve the per-business referral code for a campaign's owner so the
- * customer-facing "Powered by" link and QR poster credit the RIGHT business.
- *
- * Keyed on the owner's `user.id` to match the dashboard share widget
- * (getOrCreateCode(ownerType, user.id) in /api/v1/referrals/me) — for real
- * signups user.id differs from businessId, so keying off businessId would mint
- * a different code and split attribution. Seeded demo businesses (not in
- * auth_users) fall back to businessId, where user.id === businessId anyway.
- * Best-effort: returns null on any failure so the public page never breaks.
- */
-async function getOwnerRefCode(businessId: string): Promise<string | null> {
-  try {
-    await ensureUsersSeeded();
-    const owner = getUserByBusinessId(businessId);
-    const ownerId = owner?.id ?? businessId;
-    const code = await getOrCreateCode("business", ownerId);
-    return code.code;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Look up a campaign: in-memory map → event-store rehydrate → durable DB row.
@@ -141,7 +117,7 @@ export default async function CampaignPage({ params }: PageProps) {
   // credited — the two referral-code systems are reconciled (codes.ts issues
   // the shared "/?ref=CODE" and signup records the conversion against it via
   // findByCode + recordConversion). Channel utm params are preserved.
-  const ownerRefCode = await getOwnerRefCode(campaign.businessId);
+  const ownerRefCode = await ownerReferralCode(campaign.businessId);
   const powrdUtm = `utm_source=campaign_page&utm_medium=powered_by&utm_campaign=${encodeURIComponent(campaignId)}`;
   const poweredByHref = ownerRefCode
     ? `/?${powrdUtm}&ref=${encodeURIComponent(ownerRefCode)}`
