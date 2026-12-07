@@ -576,16 +576,13 @@ export const SCHEMA = {
     columns: {
       id: { type: "uuid", nullable: false, default: "gen_random_uuid()" },
       // The actor who owns this code. Either business_id OR influencer_id is set, never both.
-      business_id: {
-        type: "uuid",
-        nullable: true,
-        references: { table: "businesses", column: "id", onDelete: "CASCADE" },
-      },
-      influencer_id: {
-        type: "uuid",
-        nullable: true,
-        references: { table: "influencers", column: "id", onDelete: "CASCADE" },
-      },
+      // business_id and influencer_id are text, with no foreign key: a real
+      // business's id is biz_<user id> and a creator's usr_<16 hex>, both in
+      // auth_users, never in the seeded businesses or influencers tables. They
+      // were uuids with foreign keys there, which refused every real code,
+      // until changeUuidColumnsToText (migrate.ts) changed them.
+      business_id: { type: "text", nullable: true },
+      influencer_id: { type: "text", nullable: true },
       code: { type: "varchar(50)", nullable: false },
       // Lifecycle metrics surfaced in the owner's dashboard.
       uses_count: { type: "int", nullable: false, default: "0" },
@@ -599,27 +596,19 @@ export const SCHEMA = {
       { columns: ["business_id"], unique: false, name: "referral_codes_business_idx" },
       { columns: ["influencer_id"], unique: false, name: "referral_codes_influencer_idx" },
     ],
-    relations: [
-      { type: "many-to-one", table: "businesses", foreignKey: "business_id", description: "Code belongs to a business" },
-      { type: "many-to-one", table: "influencers", foreignKey: "influencer_id", description: "Code belongs to an influencer" },
-    ],
+    // No foreign keys: the owner's id is an auth_users id (see business_id).
+    relations: [],
   },
 
   referral_attributions: {
     columns: {
       id: { type: "uuid", nullable: false, default: "gen_random_uuid()" },
       code: { type: "varchar(50)", nullable: false },
-      // The thing that got created via this code (one is set).
-      attributed_business_id: {
-        type: "uuid",
-        nullable: true,
-        references: { table: "businesses", column: "id", onDelete: "CASCADE" },
-      },
-      attributed_influencer_id: {
-        type: "uuid",
-        nullable: true,
-        references: { table: "influencers", column: "id", onDelete: "CASCADE" },
-      },
+      // The thing that got created via this code (one is set). Text, with no
+      // foreign key, as referral_codes' owner columns are: signup writes the
+      // new business's biz_<user id> or the new creator's usr_<16 hex>.
+      attributed_business_id: { type: "text", nullable: true },
+      attributed_influencer_id: { type: "text", nullable: true },
       attributed_email: { type: "varchar(255)", nullable: true },
       // NOTE: the shipped DDL in migrations.ts names this `created_at`. Do not
       // rename it here without a migration — a query written against the wrong
@@ -648,17 +637,14 @@ export const SCHEMA = {
   influencer_earnings: {
     columns: {
       id: { type: "uuid", nullable: false, default: "gen_random_uuid()" },
-      influencer_id: {
-        type: "uuid",
-        nullable: false,
-        references: { table: "influencers", column: "id", onDelete: "CASCADE" },
-      },
+      // influencer_id (usr_<16 hex>) and business_id (biz_<user id>) are text,
+      // with no foreign key: both are auth_users ids. They were uuids with
+      // foreign keys to influencers and businesses, which refused every real
+      // earning and made every creator's earnings read fail, until
+      // changeUuidColumnsToText (migrate.ts) changed them.
+      influencer_id: { type: "text", nullable: false },
       campaign_id: { type: "varchar(100)", nullable: false },
-      business_id: {
-        type: "uuid",
-        nullable: false,
-        references: { table: "businesses", column: "id", onDelete: "CASCADE" },
-      },
+      business_id: { type: "text", nullable: false },
       submission_id: { type: "varchar(100)", nullable: false },
       amount_cents: { type: "int", nullable: false },
       currency: { type: "varchar(50)", nullable: false, default: "'USD'" },
@@ -674,10 +660,8 @@ export const SCHEMA = {
       { columns: ["awarded_at"], unique: false, name: "influencer_earnings_awarded_idx" },
       { columns: ["submission_id"], unique: true, name: "influencer_earnings_submission_unique" },
     ],
-    relations: [
-      { type: "many-to-one", table: "influencers", foreignKey: "influencer_id", description: "Earning belongs to a creator" },
-      { type: "many-to-one", table: "businesses", foreignKey: "business_id", description: "Earning came from a business" },
-    ],
+    // No foreign keys: both ids are auth_users ids (see influencer_id).
+    relations: [],
   },
 
   business_subscriptions: {
@@ -687,7 +671,7 @@ export const SCHEMA = {
       // auth_users, not the seeded `businesses` table — a uuid column or FK
       // rejects every real INSERT. Production's column was a uuid with a
       // foreign key to businesses (its first schema, 2026-05-29) until
-      // changeBusinessSubscriptionsBusinessIdToText (migrate.ts) changed it; a
+      // changeUuidColumnsToText (migrate.ts) changed it; a
       // varchar(100) column, which this schema made from 2026-05-31, is left
       // as it is. id is varchar(100) here and a uuid in production; the app
       // writes crypto.randomUUID(), which fits both.
