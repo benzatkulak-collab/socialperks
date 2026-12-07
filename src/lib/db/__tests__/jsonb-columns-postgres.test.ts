@@ -40,6 +40,7 @@ async function instance() {
   const connection = await import("@/lib/db/connection");
   closers.push(() => connection.db.close());
   return {
+    db: connection.db,
     migrate: await import("@/lib/db/migrate"),
     audit: await import("@/lib/audit-log"),
     repos: await import("@/lib/db/repositories"),
@@ -96,6 +97,52 @@ describe.skipIf(!SERVER)("jsonb columns on a real Postgres", () => {
     await admin?.end();
     if (previousUrl === undefined) delete process.env.DATABASE_URL;
     else process.env.DATABASE_URL = previousUrl;
+  });
+
+  // The write rule in src/lib/db/jsonb.ts, through the app's own connection
+  // (postgres.js, prepare: false), so the header there says what happens.
+  describe("the write rule in src/lib/db/jsonb.ts", () => {
+    const OBJECT = { theme: "dark" };
+    const ARRAY = [{ platform: "instagram", handle: "@madeup.florist" }];
+
+    beforeAll(async () => {
+      await direct`create table jsonb_rule (id text primary key, c jsonb)`;
+    });
+
+    afterAll(async () => {
+      await direct`drop table if exists jsonb_rule`;
+    });
+
+    beforeEach(async () => {
+      await direct`delete from jsonb_rule`;
+    });
+
+    it("$n::text::jsonb stores JSON text as the object or array it holds", async () => {
+      await app.db.query("insert into jsonb_rule values ($1, $2::text::jsonb), ($3, $4::text::jsonb)", [
+        "object", JSON.stringify(OBJECT), "array", JSON.stringify(ARRAY),
+      ]);
+      expect(await typesOf("jsonb_rule", "object", ["c"])).toEqual({ c: "object" });
+      expect(await typesOf("jsonb_rule", "array", ["c"])).toEqual({ c: "array" });
+    });
+
+    it("$n::text::jsonb refuses a value sent without JSON.stringify, and stores nothing", async () => {
+      await expect(app.db.query("insert into jsonb_rule values ($1, $2::text::jsonb)", ["object", OBJECT])).rejects.toThrow(
+        /invalid input syntax for type json/,
+      );
+      await expect(app.db.query("insert into jsonb_rule values ($1, $2::text::jsonb)", ["array", ARRAY])).rejects.toThrow(
+        /invalid input syntax for type json/,
+      );
+      expect((await direct`select count(*)::int as n from jsonb_rule`)[0].n).toBe(0);
+    });
+
+    it("a plain $n stores the object or array itself, but JSON text as one string, without an error", async () => {
+      await app.db.query("insert into jsonb_rule values ($1, $2), ($3, $4), ($5, $6)", [
+        "object", OBJECT, "array", ARRAY, "text", JSON.stringify(OBJECT),
+      ]);
+      expect(await typesOf("jsonb_rule", "object", ["c"])).toEqual({ c: "object" });
+      expect(await typesOf("jsonb_rule", "array", ["c"])).toEqual({ c: "array" });
+      expect(await typesOf("jsonb_rule", "text", ["c"])).toEqual({ c: "string" });
+    });
   });
 
   describe("audit_log.meta", () => {

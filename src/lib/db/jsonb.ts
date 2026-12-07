@@ -5,14 +5,17 @@
  * JSON with JSON.stringify. A writer that passes JSON text it already made
  * gets that text encoded a second time, and the column holds a JSON string
  * ("{\"theme\":\"dark\"}") instead of the object: jsonb_typeof says
- * 'string', -> and ->> find nothing, and a GIN index sees one scalar. A JS
- * array passed as it is goes out as a Postgres array, not JSON. So every
- * writer sends JSON text and casts it twice:
+ * 'string', -> and ->> find nothing, and a GIN index sees one scalar, with
+ * no error anywhere. The writers here send JSON text and cast it twice:
  *
  *     INSERT INTO t (c) VALUES ($1::text::jsonb)    -- params: [JSON.stringify(value)]
  *
  * The parameter is then text, which postgres.js sends untouched, and
- * Postgres parses it into the object or array.
+ * Postgres parses it into the object or array. Passing the object or array
+ * itself to a plain $1 stores it correctly too. The cast is used because its
+ * mistake is loud: a value sent without JSON.stringify is refused ("invalid
+ * input syntax for type json"), where a plain $1 given JSON text stores the
+ * string without a word.
  *
  * Reading. Rows written before every writer did that hold the string until
  * something rewrites them, so a reader takes the value through jsonbObject
