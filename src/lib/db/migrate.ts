@@ -632,74 +632,121 @@ export async function changeApiKeysBusinessIdToText(conn: DatabaseConnection = d
 }
 
 /**
- * business_subscriptions.business_id was a uuid with a foreign key to
- * businesses: production's first schema (2026-05-29) made it so, and CREATE
- * TABLE IF NOT EXISTS never changed it. Business ids are text (biz_<user id>),
- * so Postgres refused every subscription the Stripe webhook tried to store
- * ("invalid input syntax for type uuid"), the webhook answered 500, and no
- * paid checkout was stored. This changes the column to text in place, as
- * API_KEYS_BUSINESS_ID_TO_TEXT does for api_keys: under an ACCESS EXCLUSIVE
- * lock on the table, checked again under it, its foreign keys on the column
- * dropped and its row-security policies re-created as they were. Dropping the
- * foreign key also takes an ACCESS EXCLUSIVE lock on businesses (its triggers
- * there go with it). lock_timeout (5 seconds) applies to each lock wait, not
- * to the whole change, so one attempt can take about 10 seconds, and reads of
- * business_subscriptions wait behind it meanwhile.
- * Whether it changed the column is left in socialperks.business_id_changed,
- * for the statement after it, in the same transaction, to read.
- *
- * It does nothing where the column is not a uuid (a new database gets text; a
- * varchar(100) column stays as it is) or where the table does not exist yet.
+ * Columns that hold one of the app's ids, which are text (a user is
+ * usr_<16 hex>, a business biz_<user id>), but that an earlier schema made a
+ * uuid with a foreign key to businesses or influencers, tables the app never
+ * fills. CREATE TABLE IF NOT EXISTS never changed an existing column, so
+ * Postgres refused every id written to one ("invalid input syntax for type
+ * uuid"):
+ * - business_subscriptions.business_id (production's first schema,
+ *   2026-05-29): the Stripe webhook answered 500 and no paid checkout was
+ *   stored;
+ * - referral_codes and referral_attributions: no referral code was saved, the
+ *   referral routes answered 500, and a signup through a code saved no
+ *   attribution;
+ * - influencer_earnings: a creator's earnings read failed, and read as $0.
+ * changeUuidColumnsToText changes each to text in place. A table's columns
+ * are next to each other here, and every instance takes the tables in this
+ * order.
  */
-const BUSINESS_SUBSCRIPTIONS_BUSINESS_ID_TO_TEXT = `
-DO $business_subscriptions_business_id$
+const TEXT_ID_COLUMNS: ReadonlyArray<{ table: string; column: string }> = [
+  { table: "business_subscriptions", column: "business_id" },
+  { table: "referral_codes", column: "business_id" },
+  { table: "referral_codes", column: "influencer_id" },
+  { table: "referral_attributions", column: "attributed_business_id" },
+  { table: "referral_attributions", column: "attributed_influencer_id" },
+  { table: "influencer_earnings", column: "influencer_id" },
+  { table: "influencer_earnings", column: "business_id" },
+];
+
+/** A lower-case SQL name, safe to put in a statement as a string literal. */
+function plainName(name: string): string {
+  if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`Not a plain SQL name: ${name}`);
+  return name;
+}
+
+/**
+ * Change the given columns of one table from uuid to text, in place, once:
+ * under an ACCESS EXCLUSIVE lock on the table (waiting 5 seconds at most),
+ * checked again under it, so instances starting together change each column
+ * once and the rest find it done. The columns change in one ALTER TABLE, so
+ * the table is rewritten once.
+ *
+ * The columns' foreign keys are dropped. Dropping one also takes an ACCESS
+ * EXCLUSIVE lock on the table it points at (its triggers there go with it),
+ * so they are dropped in the order of those tables' names: two instances
+ * changing two tables then take businesses before influencers, and never wait
+ * for each other in a circle. The table's row-security policies, which
+ * Postgres will not let a column type change run under, are dropped and
+ * re-created as they were.
+ *
+ * lock_timeout (5 seconds) applies to each lock wait, not to the whole
+ * change, so one table can take about 15 seconds (itself, businesses,
+ * influencers), and reads of it wait behind it meanwhile. The columns it
+ * changed are left, comma-separated, in socialperks.columns_changed, for the
+ * statement after it, in the same transaction, to read.
+ *
+ * It does nothing to a column that is not a uuid (a new database gets text; a
+ * varchar column stays as it is), or where the table does not exist yet.
+ */
+function uuidColumnsToTextSql(table: string, columns: readonly string[]): string {
+  const wanted = columns.map((c) => `'${plainName(c)}'`).join(", ");
+  return `
+DO $text_id_columns$
 DECLARE
+  target text := '${plainName(table)}';
+  wanted text[] := ARRAY[${wanted}]::text[];
+  changing text[];
   fk_name text;
   pol record;
   policy_names text[] := ARRAY[]::text[];
   policy_ddl text[] := ARRAY[]::text[];
   stmt text;
 BEGIN
-  PERFORM set_config('socialperks.business_id_changed', 'no', true);
+  PERFORM set_config('socialperks.columns_changed', '', true);
 
   IF NOT EXISTS (
     SELECT 1 FROM pg_attribute
-     WHERE attrelid = to_regclass('business_subscriptions') AND attname = 'business_id'
+     WHERE attrelid = to_regclass(target) AND attname::text = ANY (wanted)
        AND NOT attisdropped AND atttypid = 'uuid'::regtype
   ) THEN
     RETURN;
   END IF;
 
   PERFORM set_config('lock_timeout', '5s', true);
-  LOCK TABLE business_subscriptions IN ACCESS EXCLUSIVE MODE;
+  EXECUTE format('LOCK TABLE %I IN ACCESS EXCLUSIVE MODE', target);
 
-  -- Again, under the lock: another instance may have changed it while this one waited.
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_attribute
-     WHERE attrelid = 'business_subscriptions'::regclass AND attname = 'business_id'
-       AND NOT attisdropped AND atttypid = 'uuid'::regtype
-  ) THEN
+  -- Again, under the lock: another instance may have changed them while this one waited.
+  SELECT coalesce(array_agg(attname::text ORDER BY attnum), ARRAY[]::text[]) INTO changing
+    FROM pg_attribute
+   WHERE attrelid = target::regclass AND attname::text = ANY (wanted)
+     AND NOT attisdropped AND atttypid = 'uuid'::regtype;
+  IF cardinality(changing) = 0 THEN
     RETURN;
   END IF;
 
   FOR fk_name IN
     SELECT con.conname
       FROM pg_constraint con
-      JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = ANY (con.conkey)
-     WHERE con.conrelid = 'business_subscriptions'::regclass AND con.contype = 'f' AND att.attname = 'business_id'
+     WHERE con.conrelid = target::regclass AND con.contype = 'f'
+       AND EXISTS (
+         SELECT 1 FROM pg_attribute att
+          WHERE att.attrelid = con.conrelid AND att.attnum = ANY (con.conkey)
+            AND att.attname::text = ANY (changing))
+     ORDER BY con.confrelid::regclass::text, con.conname
   LOOP
-    EXECUTE format('ALTER TABLE business_subscriptions DROP CONSTRAINT %I', fk_name);
+    EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', target, fk_name);
   END LOOP;
 
   FOR pol IN
     SELECT policyname, permissive, roles, cmd, qual, with_check
       FROM pg_policies
-     WHERE schemaname = current_schema() AND tablename = 'business_subscriptions'
+     WHERE schemaname = current_schema() AND tablename::text = target
   LOOP
     policy_names := policy_names || pol.policyname::text;
     policy_ddl := policy_ddl || format(
-      'CREATE POLICY %I ON business_subscriptions AS %s FOR %s TO %s%s%s',
-      pol.policyname, pol.permissive, pol.cmd,
+      'CREATE POLICY %I ON %I AS %s FOR %s TO %s%s%s',
+      pol.policyname, target, pol.permissive, pol.cmd,
       (SELECT string_agg(CASE WHEN r = 'public' THEN 'PUBLIC' ELSE quote_ident(r) END, ', ')
          FROM unnest(pol.roles) AS r),
       CASE WHEN pol.qual IS NULL THEN '' ELSE ' USING (' || pol.qual || ')' END,
@@ -707,25 +754,33 @@ BEGIN
   END LOOP;
 
   FOREACH stmt IN ARRAY policy_names LOOP
-    EXECUTE format('DROP POLICY %I ON business_subscriptions', stmt);
+    EXECUTE format('DROP POLICY %I ON %I', stmt, target);
   END LOOP;
 
-  ALTER TABLE business_subscriptions ALTER COLUMN business_id TYPE text USING business_id::text;
+  EXECUTE format('ALTER TABLE %I %s', target,
+    (SELECT string_agg(format('ALTER COLUMN %I TYPE text USING %I::text', c, c), ', ')
+       FROM unnest(changing) AS c));
 
   FOREACH stmt IN ARRAY policy_ddl LOOP
     EXECUTE stmt;
   END LOOP;
 
-  PERFORM set_config('socialperks.business_id_changed', 'yes', true);
+  PERFORM set_config('socialperks.columns_changed', array_to_string(changing, ','), true);
 END
-$business_subscriptions_business_id$;
+$text_id_columns$;
 `;
+}
 
-/** The one catalog read every start makes: is business_subscriptions.business_id still a uuid? */
-const BUSINESS_SUBSCRIPTIONS_BUSINESS_ID_IS_UUID = `
-SELECT 1 AS is_uuid FROM pg_attribute
- WHERE attrelid = to_regclass('business_subscriptions') AND attname = 'business_id'
-   AND NOT attisdropped AND atttypid = 'uuid'::regtype`;
+/** The one catalog read every start makes: which of the columns are still a uuid, as table.column. */
+function stillUuidSql(columns: ReadonlyArray<{ table: string; column: string }>): string {
+  const values = columns.map((c) => `('${plainName(c.table)}', '${plainName(c.column)}')`).join(", ");
+  return `
+SELECT want.table_name || '.' || want.column_name AS name
+  FROM (VALUES ${values}) AS want (table_name, column_name)
+  JOIN pg_attribute att
+    ON att.attrelid = to_regclass(want.table_name) AND att.attname::text = want.column_name
+ WHERE NOT att.attisdropped AND att.atttypid = 'uuid'::regtype`;
+}
 
 /** What a start-up fix-up did to one column. */
 export interface FixupOutcome {
@@ -742,50 +797,102 @@ export interface FixupOutcome {
   error?: string;
 }
 
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 /**
- * Change business_subscriptions.business_id from uuid to text (see
- * BUSINESS_SUBSCRIPTIONS_BUSINESS_ID_TO_TEXT). Never throws: a failure comes
- * back as a "failed" outcome.
+ * Change the given columns from uuid to text (see uuidColumnsToTextSql),
+ * table by table, in the order given. Never throws: a failure comes back as a
+ * "failed" outcome for each of the table's columns that is still a uuid.
+ * Each table changes in a transaction of its own, READ COMMITTED, so its
+ * check under the lock sees another instance's change, and a change that
+ * fails leaves that table as it was (a dropped foreign key comes back) and
+ * the other tables to go on.
+ */
+async function changeColumnsToText(
+  conn: DatabaseConnection,
+  columns: ReadonlyArray<{ table: string; column: string }>,
+): Promise<FixupOutcome[]> {
+  const names = columns.map((c) => `${c.table}.${c.column}`);
+  if (conn instanceof InMemoryConnection) return names.map((column) => ({ column, status: "not-needed" }));
+
+  let stillUuid: Set<string>;
+  try {
+    const { rows } = await conn.query<{ name: string }>(stillUuidSql(columns));
+    stillUuid = new Set(rows.map((r) => r.name));
+  } catch (err) {
+    const error = errorText(err);
+    return names.map((column) => ({ column, status: "failed", to: "text", error }));
+  }
+
+  const outcomes = new Map<string, FixupOutcome>();
+  for (const table of new Set(columns.map((c) => c.table))) {
+    const own = columns.filter((c) => c.table === table).map((c) => c.column);
+    const uuid = own.filter((c) => stillUuid.has(`${table}.${c}`));
+    if (uuid.length === 0) {
+      for (const c of own) outcomes.set(`${table}.${c}`, { column: `${table}.${c}`, status: "not-needed" });
+      continue;
+    }
+
+    let tx: TransactionClient | undefined;
+    try {
+      tx = await conn.transaction("read_committed");
+      await tx.query(uuidColumnsToTextSql(table, own));
+      const { rows } = await tx.query<{ changed: string | null }>(
+        "SELECT current_setting('socialperks.columns_changed', true) AS changed",
+      );
+      await tx.commit();
+      tx = undefined;
+      const changed = new Set((rows[0]?.changed ?? "").split(",").filter(Boolean));
+      for (const c of own) {
+        const column = `${table}.${c}`;
+        outcomes.set(column, changed.has(c) ? { column, status: "changed", to: "text" } : { column, status: "not-needed" });
+      }
+    } catch (err) {
+      if (tx) await tx.rollback().catch(() => {});
+      const error = errorText(err);
+      for (const c of own) {
+        const column = `${table}.${c}`;
+        outcomes.set(
+          column,
+          uuid.includes(c) ? { column, status: "failed", to: "text", error } : { column, status: "not-needed" },
+        );
+      }
+    }
+  }
+  return names.map((column) => outcomes.get(column)!);
+}
+
+/**
+ * Change every column in TEXT_ID_COLUMNS that is still a uuid to text. Never
+ * throws: a failure comes back as a "failed" outcome.
  *
  * Unlike changeApiKeysBusinessIdToText, it runs on every start, before the
  * schema check, and a failure never stops the migration:
  * - Every start until it has succeeded, whether or not the schema is already
- *   recorded: a start that could not change the column leaves it to the next
- *   one, not to the next release. Once the column is text, a start costs only
- *   the one catalog read, which finds nothing to do.
- * - Never fatal: a lock wait past 5 seconds (on business_subscriptions, or on
- *   businesses for the foreign key), a role that does not own the
- *   table, or a view or rule on the column would otherwise hold back the
- *   release's whole schema over one column. The failure is returned for the
- *   caller to report (the boot log prints it and sends it to captureError).
- * The change runs in a transaction of its own, READ COMMITTED, so its check
- * under the lock sees another instance's change, and a change that fails
- * leaves nothing half done (a dropped foreign key comes back).
+ *   recorded: a start that could not change a column leaves it to the next
+ *   one, not to the next release. Once every column is text, a start costs
+ *   only the one catalog read, which finds nothing to do.
+ * - Never fatal: a lock wait past 5 seconds (on the table, or on businesses
+ *   or influencers for a foreign key), a role that does not own the table, or
+ *   a view or rule on a column would otherwise hold back the release's whole
+ *   schema over one column. The failure is returned for the caller to report
+ *   (the boot log prints it and sends it to captureError).
  */
+export async function changeUuidColumnsToText(conn: DatabaseConnection = db): Promise<FixupOutcome[]> {
+  return changeColumnsToText(conn, TEXT_ID_COLUMNS);
+}
+
+/** changeUuidColumnsToText for business_subscriptions.business_id alone. */
 export async function changeBusinessSubscriptionsBusinessIdToText(
   conn: DatabaseConnection = db,
 ): Promise<FixupOutcome> {
-  const column = "business_subscriptions.business_id";
-  if (conn instanceof InMemoryConnection) return { column, status: "not-needed" };
-  let tx: TransactionClient | undefined;
-  try {
-    const found = await conn.query(BUSINESS_SUBSCRIPTIONS_BUSINESS_ID_IS_UUID);
-    if (found.rows.length === 0) return { column, status: "not-needed" };
-
-    tx = await conn.transaction("read_committed");
-    await tx.query(BUSINESS_SUBSCRIPTIONS_BUSINESS_ID_TO_TEXT);
-    const { rows } = await tx.query<{ changed: string | null }>(
-      "SELECT current_setting('socialperks.business_id_changed', true) AS changed",
-    );
-    await tx.commit();
-    tx = undefined;
-    return rows[0]?.changed === "yes"
-      ? { column, status: "changed", to: "text" }
-      : { column, status: "not-needed" };
-  } catch (err) {
-    if (tx) await tx.rollback().catch(() => {});
-    return { column, status: "failed", to: "text", error: err instanceof Error ? err.message : String(err) };
-  }
+  const [outcome] = await changeColumnsToText(
+    conn,
+    TEXT_ID_COLUMNS.filter((c) => c.table === "business_subscriptions"),
+  );
+  return outcome;
 }
 
 // ─── Public API ─────────────────────────────────────────────────────────────
@@ -800,7 +907,7 @@ export interface MigrationResult {
   skipped: boolean;
   error?: string;
   /**
-   * What the start-up fix-ups did (changeBusinessSubscriptionsBusinessIdToText).
+   * What the start-up fix-ups did (changeUuidColumnsToText), one per column.
    * They never make `success` false: a failed one is listed here for the
    * caller to report, and runs again on the next start.
    */
@@ -834,8 +941,8 @@ export async function runMigrations(
     await ensureTrackingTable(conn);
 
     // Every start, before the schema check, and never fatal, unlike the
-    // api_keys change below (see changeBusinessSubscriptionsBusinessIdToText).
-    fixups = [await changeBusinessSubscriptionsBusinessIdToText(conn)];
+    // api_keys change below (see changeUuidColumnsToText).
+    fixups = await changeUuidColumnsToText(conn);
 
     // Check if already applied
     const alreadyApplied = await isSchemaApplied(conn, migrationName);

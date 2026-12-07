@@ -20,7 +20,7 @@ import {
 } from "@/lib/billing/store";
 import { stripe, isStripeConfigured } from "@/lib/stripe";
 import { captureError } from "@/lib/monitoring";
-import { businessRepo } from "@/lib/db/repositories";
+import { findBusinessAccount } from "@/lib/auth/user-store";
 import {
   emailProvider,
   subscriptionStartedEmail,
@@ -209,7 +209,7 @@ export const POST = withTiming(async (req: NextRequest) => {
         // Failures here must NOT fail the webhook — Stripe will retry
         // and we'd end up double-creating the subscription. Best-effort.
         try {
-          const business = await businessRepo.findById(businessId);
+          const business = await findBusinessAccount(businessId);
           if (business?.email && business?.name) {
             // Direct send — the job queue worker (startAllQueues) is never
             // started in serverless, so an enqueued email silently never
@@ -347,7 +347,7 @@ export const POST = withTiming(async (req: NextRequest) => {
         }
 
         try {
-          const business = await businessRepo.findById(businessId);
+          const business = await findBusinessAccount(businessId);
           const email = customerEmail ?? business?.email;
           const name = business?.name ?? "there";
           if (!email) {
@@ -376,10 +376,9 @@ export const POST = withTiming(async (req: NextRequest) => {
             `[Billing Webhook] Sent abandoned-checkout email for businessId=${businessId} plan=${plan}`
           );
         } catch (e) {
-          console.error(
-            `[Billing Webhook] Failed to enqueue abandoned-checkout email — event=${eventId}`,
-            e
-          );
+          // Best-effort, as the welcome email is: the webhook still answers
+          // 200. Reported, so a lookup or send that fails is not silent.
+          captureError(e, { source: "billing.webhook.abandoned_checkout_email", eventId, businessId });
         }
       }
       break;
