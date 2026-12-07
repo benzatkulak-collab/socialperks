@@ -1,0 +1,271 @@
+/**
+ * jsonb columns hold the objects and arrays the code writes, against a real
+ * Postgres.
+ *
+ * postgres.js turns a parameter that Postgres types as jsonb into JSON with
+ * JSON.stringify. Each writer here passed JSON text it had already made, so
+ * that text was encoded a second time and the column held a JSON string
+ * ("{\"theme\":\"dark\"}") instead of an object: jsonb_typeof said 'string',
+ * -> and ->> found nothing, and a GIN index saw one scalar. The fake
+ * database the other tests use cannot show this; here the real statements
+ * run. Each writer now sends its JSON text as text and casts it,
+ * $n::text::jsonb, so Postgres parses it into the object.
+ *
+ * Rows written before that stay strings until something rewrites them, so
+ * each reader is also checked on such a row: it must read the object, not
+ * the string.
+ *
+ * Runs only when TEST_DATABASE_URL names a Postgres server where it may
+ * create, and then drop, a database of its own; CI's test job sets one.
+ * Skipped otherwise. All ids, names, addresses and handles here are made up.
+ */
+
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from "vitest";
+import postgres from "postgres";
+
+const SERVER = process.env.TEST_DATABASE_URL;
+const DATABASE = `sp_jsonb_columns_test_${process.pid}`;
+
+let admin: postgres.Sql;
+let direct: postgres.Sql;
+const closers: Array<() => Promise<void>> = [];
+const previousUrl = process.env.DATABASE_URL;
+
+/** A new instance: every module loads again, with a connection of its own. */
+async function instance() {
+  vi.resetModules();
+  const connection = await import("@/lib/db/connection");
+  closers.push(() => connection.db.close());
+  return {
+    migrate: await import("@/lib/db/migrate"),
+    audit: await import("@/lib/audit-log"),
+    repos: await import("@/lib/db/repositories"),
+  };
+}
+
+type Instance = Awaited<ReturnType<typeof instance>>;
+
+/** What jsonb_typeof says of each listed column of the row with this id. */
+async function typesOf(table: string, id: string, columns: string[]): Promise<Record<string, string | null>> {
+  const picks = columns.map((c) => `jsonb_typeof(${c}) as ${c}`).join(", ");
+  const [row] = await direct.unsafe(`select ${picks} from ${table} where id = $1`, [id]);
+  return { ...row } as Record<string, string | null>;
+}
+
+/**
+ * Make the row's column what a write before the fix left there: the value's
+ * JSON text, stored as a jsonb string.
+ */
+async function asWrittenBeforeTheFix(table: string, column: string, id: string, value: unknown): Promise<void> {
+  await direct.unsafe(`update ${table} set ${column} = to_jsonb($1::text) where id = $2`, [JSON.stringify(value), id]);
+  expect(await typesOf(table, id, [column])).toEqual({ [column]: "string" });
+}
+
+// In CI these tests must run: skipped there, a string in a jsonb column would pass again.
+it.runIf(process.env.CI)("runs in CI, where TEST_DATABASE_URL is set, so the tests below are not skipped", () => {
+  expect(SERVER, "TEST_DATABASE_URL is not set in CI").toBeTruthy();
+});
+
+describe.skipIf(!SERVER)("jsonb columns on a real Postgres", () => {
+  let app: Instance;
+
+  beforeAll(async () => {
+    admin = postgres(SERVER!, { max: 1, onnotice: () => {} });
+    await admin.unsafe(`DROP DATABASE IF EXISTS ${DATABASE} WITH (FORCE)`);
+    await admin.unsafe(`CREATE DATABASE ${DATABASE}`);
+    const url = new URL(SERVER!);
+    url.pathname = `/${DATABASE}`;
+    process.env.DATABASE_URL = url.toString();
+    direct = postgres(url.toString(), { max: 1, onnotice: () => {} });
+
+    // Every table as the first start after a deploy makes it.
+    const { migrate } = await instance();
+    await direct.unsafe(migrate.generateSQL());
+
+    app = await instance();
+  });
+
+  afterAll(async () => {
+    for (const close of closers) await close().catch(() => {});
+    await direct?.end();
+    await admin?.unsafe(`DROP DATABASE IF EXISTS ${DATABASE} WITH (FORCE)`);
+    await admin?.end();
+    if (previousUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = previousUrl;
+  });
+
+  describe("audit_log.meta", () => {
+    beforeEach(async () => {
+      await direct`delete from audit_log`;
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+    });
+
+    it("audit() stores meta as an object, and an entry with none as an empty object", async () => {
+      await app.audit.audit({
+        action: "api_key.created",
+        actor: "user:usr_0a1b2c3d4e5f6071",
+        businessId: "biz_usr_0a1b2c3d4e5f6071",
+        ok: true,
+        meta: { keyId: "key_madeup_0001", scopes: ["read", "write"] },
+      });
+      await app.audit.audit({ action: "auth.logout", actor: "user:usr_0a1b2c3d4e5f6071", ok: true });
+
+      const rows = await direct`
+        select action, jsonb_typeof(meta) as kind, meta->>'keyId' as key_id, meta->'scopes' as scopes
+          from audit_log order by action`;
+      expect(rows.map((r) => ({ ...r }))).toEqual([
+        { action: "api_key.created", kind: "object", key_id: "key_madeup_0001", scopes: ["read", "write"] },
+        { action: "auth.logout", kind: "object", key_id: null, scopes: null },
+      ]);
+    });
+
+    it("queryAuditLog reads meta as an object, from new rows and from rows written before the fix", async () => {
+      await app.audit.audit({
+        action: "api_key.revoked",
+        actor: "user:usr_0a1b2c3d4e5f6071",
+        ok: true,
+        meta: { keyId: "key_madeup_0002" },
+      });
+      await direct`
+        insert into audit_log (action, actor, ok, meta, occurred_at) values
+          ('auth.login_failed', 'user:usr_9f8e7d6c5b4a3921', false, to_jsonb(${JSON.stringify({ reason: "bad_password" })}::text), now() - interval '1 hour'),
+          ('auth.login_failed', 'user:usr_9f8e7d6c5b4a3922', false, to_jsonb('not json'::text), now() - interval '2 hours'),
+          ('auth.login_failed', 'user:usr_9f8e7d6c5b4a3923', false, null, now() - interval '3 hours')`;
+
+      const { entries, fromDb } = await app.audit.queryAuditLog({});
+      expect(fromDb).toBe(true);
+      expect(entries.map((e) => [e.actor, e.meta])).toEqual([
+        ["user:usr_0a1b2c3d4e5f6071", { keyId: "key_madeup_0002" }],
+        ["user:usr_9f8e7d6c5b4a3921", { reason: "bad_password" }],
+        ["user:usr_9f8e7d6c5b4a3922", undefined],
+        ["user:usr_9f8e7d6c5b4a3923", undefined],
+      ]);
+    });
+  });
+
+  describe("users.preferences", () => {
+    beforeEach(async () => {
+      await direct`delete from influencers`;
+      await direct`delete from users`;
+    });
+
+    it("create and update store preferences as an object, and the reads return it", async () => {
+      const made = await app.repos.userRepo.create({
+        email: "owner.one@example.test",
+        name: "Owner One",
+        preferences: { theme: "dark", digest: { weekly: true } },
+      });
+      expect(await typesOf("users", made.id, ["preferences"])).toEqual({ preferences: "object" });
+      expect(made.preferences).toEqual({ theme: "dark", digest: { weekly: true } });
+
+      const bare = await app.repos.userRepo.create({ email: "owner.two@example.test", name: "Owner Two" });
+      expect(await typesOf("users", bare.id, ["preferences"])).toEqual({ preferences: "object" });
+      expect(bare.preferences).toEqual({});
+
+      const changed = await app.repos.userRepo.update(made.id, { preferences: { theme: "light" } });
+      expect(await typesOf("users", made.id, ["preferences"])).toEqual({ preferences: "object" });
+      expect(changed?.preferences).toEqual({ theme: "light" });
+      expect((await app.repos.userRepo.findById(made.id))?.preferences).toEqual({ theme: "light" });
+    });
+
+    it("every read returns the object from a row written before the fix", async () => {
+      const made = await app.repos.userRepo.create({ email: "owner.three@example.test", name: "Owner Three" });
+      await asWrittenBeforeTheFix("users", "preferences", made.id, { theme: "dark" });
+
+      expect((await app.repos.userRepo.findById(made.id))?.preferences).toEqual({ theme: "dark" });
+      expect((await app.repos.userRepo.findByEmail("owner.three@example.test"))?.preferences).toEqual({ theme: "dark" });
+      expect((await app.repos.userRepo.findMany({})).data.map((u) => u.preferences)).toEqual([{ theme: "dark" }]);
+      const changed = await app.repos.userRepo.update(made.id, { name: "Owner Three B" });
+      expect(changed?.preferences).toEqual({ theme: "dark" });
+    });
+  });
+
+  describe("businesses.social_links", () => {
+    beforeEach(async () => {
+      await direct`delete from businesses`;
+    });
+
+    const LINKS = [{ platform: "instagram", handle: "@madeup.bakery" }];
+
+    it("create and update store social_links as an array, and the reads return it", async () => {
+      const made = await app.repos.businessRepo.create({
+        name: "Madeup Bakery",
+        type: "bakery",
+        email: "hello@madeup-bakery.example.test",
+        social_links: LINKS,
+      });
+      expect(await typesOf("businesses", made.id, ["social_links"])).toEqual({ social_links: "array" });
+      expect(made.social_links).toEqual(LINKS);
+
+      const bare = await app.repos.businessRepo.create({ name: "Madeup Cafe", type: "cafe", email: "hi@madeup-cafe.example.test" });
+      expect(await typesOf("businesses", bare.id, ["social_links"])).toEqual({ social_links: "array" });
+      expect(bare.social_links).toEqual([]);
+
+      const more = [...LINKS, { platform: "tiktok", handle: "@madeupbakery" }];
+      const changed = await app.repos.businessRepo.update(made.id, { social_links: more });
+      expect(await typesOf("businesses", made.id, ["social_links"])).toEqual({ social_links: "array" });
+      expect(changed?.social_links).toEqual(more);
+      expect((await app.repos.businessRepo.findById(made.id))?.social_links).toEqual(more);
+    });
+
+    it("every read returns the array from a row written before the fix", async () => {
+      const made = await app.repos.businessRepo.create({ name: "Madeup Deli", type: "deli", email: "deli@madeup.example.test" });
+      await asWrittenBeforeTheFix("businesses", "social_links", made.id, LINKS);
+
+      expect((await app.repos.businessRepo.findById(made.id))?.social_links).toEqual(LINKS);
+      expect((await app.repos.businessRepo.findByEmail("deli@madeup.example.test"))?.social_links).toEqual(LINKS);
+      expect((await app.repos.businessRepo.findMany({})).data.map((b) => b.social_links)).toEqual([LINKS]);
+      const changed = await app.repos.businessRepo.update(made.id, { name: "Madeup Deli B" });
+      expect(changed?.social_links).toEqual(LINKS);
+    });
+  });
+
+  describe("influencers.rate_card and influencers.portfolio", () => {
+    let userId: string;
+
+    beforeEach(async () => {
+      await direct`delete from influencers`;
+      await direct`delete from users`;
+      userId = (await app.repos.userRepo.create({ email: "creator@example.test", name: "Madeup Creator", role: "influencer" })).id;
+    });
+
+    const RATES = { instagram_post: 150, tiktok_video: 220 };
+    const PORTFOLIO = [{ url: "https://example.test/post/1", platform: "instagram" }];
+
+    it("create and update store rate_card as an object and portfolio as an array, and the reads return them", async () => {
+      const made = await app.repos.influencerRepo.create({
+        user_id: userId,
+        display_name: "Madeup Creator",
+        rate_card: RATES,
+        portfolio: PORTFOLIO,
+      });
+      expect(await typesOf("influencers", made.id, ["rate_card", "portfolio"])).toEqual({ rate_card: "object", portfolio: "array" });
+      expect([made.rate_card, made.portfolio]).toEqual([RATES, PORTFOLIO]);
+
+      const secondUser = await app.repos.userRepo.create({ email: "creator.two@example.test", name: "Madeup Creator Two", role: "influencer" });
+      const bare = await app.repos.influencerRepo.create({ user_id: secondUser.id, display_name: "Madeup Creator Two" });
+      expect(await typesOf("influencers", bare.id, ["rate_card", "portfolio"])).toEqual({ rate_card: "object", portfolio: "array" });
+      expect([bare.rate_card, bare.portfolio]).toEqual([{}, []]);
+
+      const changed = await app.repos.influencerRepo.update(made.id, { rate_card: { instagram_post: 175 }, portfolio: [] });
+      expect(await typesOf("influencers", made.id, ["rate_card", "portfolio"])).toEqual({ rate_card: "object", portfolio: "array" });
+      expect([changed?.rate_card, changed?.portfolio]).toEqual([{ instagram_post: 175 }, []]);
+      const read = await app.repos.influencerRepo.findById(made.id);
+      expect([read?.rate_card, read?.portfolio]).toEqual([{ instagram_post: 175 }, []]);
+    });
+
+    it("every read returns the object and the array from a row written before the fix", async () => {
+      const made = await app.repos.influencerRepo.create({ user_id: userId, display_name: "Madeup Creator" });
+      await asWrittenBeforeTheFix("influencers", "rate_card", made.id, RATES);
+      await asWrittenBeforeTheFix("influencers", "portfolio", made.id, PORTFOLIO);
+
+      const byId = await app.repos.influencerRepo.findById(made.id);
+      expect([byId?.rate_card, byId?.portfolio]).toEqual([RATES, PORTFOLIO]);
+      const byUser = await app.repos.influencerRepo.findByUserId(userId);
+      expect([byUser?.rate_card, byUser?.portfolio]).toEqual([RATES, PORTFOLIO]);
+      expect((await app.repos.influencerRepo.findMany({})).data.map((i) => [i.rate_card, i.portfolio])).toEqual([[RATES, PORTFOLIO]]);
+      const changed = await app.repos.influencerRepo.update(made.id, { bio: "Made up." });
+      expect([changed?.rate_card, changed?.portfolio]).toEqual([RATES, PORTFOLIO]);
+    });
+  });
+});
