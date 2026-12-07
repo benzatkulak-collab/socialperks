@@ -133,29 +133,43 @@ export function audit(entry: AuditEntry): Promise<void> {
 }
 
 async function persistAuditEntry(entry: AuditEntry & { timestamp: string }): Promise<void> {
-  // Note: relies on the audit_log table existing in Postgres. We define
-  // it in the schema but if the migration hasn't been run, this swallows
-  // the error and logs to console only — no impact on the operation
-  // being audited.
-  try {
-    await db.query(
-      `INSERT INTO audit_log (action, actor, business_id, resource_id, ok, ip, meta, occurred_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [
-        entry.action,
-        entry.actor,
-        entry.businessId ?? null,
-        entry.resourceId ?? null,
-        entry.ok,
-        entry.ip ?? null,
-        JSON.stringify(entry.meta ?? {}),
-        entry.timestamp,
-      ]
-    );
-  } catch {
-    // Most likely cause: audit_log table not yet migrated. Don't crash;
-    // the console log captures the entry regardless.
+  // A failed write (the audit_log table not migrated yet, a database that
+  // cannot be reached) rejects here, and audit() logs it: the operation being
+  // audited is not affected, and the console line above still has the entry.
+  await db.query(
+    `INSERT INTO audit_log (action, actor, business_id, resource_id, ok, ip, meta, occurred_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [
+      entry.action,
+      entry.actor,
+      entry.businessId ?? null,
+      entry.resourceId ?? null,
+      entry.ok,
+      entry.ip ?? null,
+      // The object itself: meta is jsonb, and postgres.js serializes a jsonb
+      // parameter, so a JSON string here was saved as one string, not an object.
+      entry.meta ?? {},
+      entry.timestamp,
+    ]
+  );
+}
+
+/**
+ * An entry's meta as an object. Rows saved before 2026-12 hold it as one JSON
+ * string (see persistAuditEntry), which is parsed here.
+ */
+function metaObject(meta: unknown): Record<string, unknown> | undefined {
+  let value = meta;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return undefined;
+    }
   }
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 }
 
 /** Test helper. */
@@ -236,7 +250,7 @@ export async function queryAuditLog(q: AuditQuery): Promise<AuditQueryResult> {
       const rowsResult = await db.query<{
         action: string; actor: string; business_id: string | null;
         resource_id: string | null; ok: boolean; ip: string | null;
-        meta: Record<string, unknown> | null; occurred_at: string;
+        meta: unknown; occurred_at: string;
       }>(
         `SELECT action, actor, business_id, resource_id, ok, ip, meta, occurred_at
          FROM audit_log ${whereSql}
@@ -252,7 +266,7 @@ export async function queryAuditLog(q: AuditQuery): Promise<AuditQueryResult> {
           resourceId: r.resource_id,
           ok: r.ok,
           ip: r.ip ?? undefined,
-          meta: r.meta ?? undefined,
+          meta: metaObject(r.meta),
           timestamp: new Date(r.occurred_at).toISOString(),
         })),
         total,

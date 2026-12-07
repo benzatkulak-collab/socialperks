@@ -25,7 +25,8 @@ import { awardPerk, persistPerk } from "@/lib/perk-wallet";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { ensureCampaignLoadedChecked, persistLifecycle } from "@/lib/campaign-state-machine/persist";
 import { validateId, validateString, validateEnum } from "@/lib/security/validate";
-import { emailProvider, submissionApprovedEmail, submissionRejectedEmail } from "@/lib/email";
+import { emailProvider, assertSent, submissionApprovedEmail, submissionRejectedEmail } from "@/lib/email";
+import { captureError } from "@/lib/monitoring";
 import { perkLinkUrl } from "@/lib/security/perk-link";
 import type { LaunchedCampaign } from "@/lib/types";
 import { eventPublisher } from "@/lib/realtime/publisher";
@@ -298,22 +299,31 @@ export const POST = withTiming(async (req: NextRequest) => {
     const recipientName = submitterName || "there";
     const campaignName = resolvedCampaign.name || "your campaign";
 
-    if (dv.data === "approve") {
-      const perkDisplay = perk?.calculation
-        ? `$${perk.calculation.totalValue.toFixed(2)}`
-        : "a perk";
-      // Magic link to the customer's perk page — they have no account, so this
-      // signed token is the only way they can see and redeem their reward.
-      const template = submissionApprovedEmail(
-        recipientName,
-        campaignName,
-        perkDisplay,
-        perkLinkUrl(submission.userId)
-      );
-      emailProvider.send({ to: submitterEmail, ...template }).catch((e: unknown) => console.error("[Email] Submission notification failed:", e instanceof Error ? e.message : e));
-    } else {
-      const template = submissionRejectedEmail(recipientName, campaignName, note);
-      emailProvider.send({ to: submitterEmail, ...template }).catch((e: unknown) => console.error("[Email] Submission notification failed:", e instanceof Error ? e.message : e));
+    // Awaited, so the email is sent before the route answers: on Netlify,
+    // work left running after the answer can be cut off when the function is
+    // frozen. A send gives up after 5 s (SEND_TIMEOUT_MS). A failure is
+    // reported, never answered to the reviewer: the review is already saved.
+    try {
+      if (dv.data === "approve") {
+        const perkDisplay = perk?.calculation
+          ? `$${perk.calculation.totalValue.toFixed(2)}`
+          : "a perk";
+        // Magic link to the customer's perk page — they have no account, so this
+        // signed token is the only way they can see and redeem their reward.
+        const template = submissionApprovedEmail(
+          recipientName,
+          campaignName,
+          perkDisplay,
+          perkLinkUrl(submission.userId)
+        );
+        assertSent(await emailProvider.send({ to: submitterEmail, ...template }), "The approval email");
+      } else {
+        const template = submissionRejectedEmail(recipientName, campaignName, note);
+        assertSent(await emailProvider.send({ to: submitterEmail, ...template }), "The rejection email");
+      }
+    } catch (e) {
+      // No address in the report: the submission id finds it.
+      captureError(e, { source: "submissions.review.email", decision: dv.data, submissionId: sv.data });
     }
   }
 
