@@ -843,6 +843,30 @@ export const SCHEMA = {
   },
 
   // ═══════════════════════════════════════════════════════════════════════════
+  // PASSWORD RESET TOKENS
+  // A reset link, until it is used or its hour is up (src/lib/auth/password-reset.ts).
+  // In the database so a link sent by one serverless instance works on any.
+  // Holds the token's SHA-256, never the token. An account has at most one:
+  // asking again replaces it. email is auth_users.email (no foreign key:
+  // auth_users is made by the user store, not by this schema).
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  password_reset_tokens: {
+    columns: {
+      token_hash: { type: "varchar(100)", nullable: false },
+      email: { type: "varchar(255)", nullable: false },
+      expires_at: { type: "timestamptz", nullable: false },
+      created_at: { type: "timestamptz", nullable: false, default: "now()" },
+    },
+    indexes: [
+      { columns: ["token_hash"], unique: true, name: "password_reset_tokens_pkey" },
+      { columns: ["email"], unique: true, name: "password_reset_tokens_email_key" },
+      { columns: ["expires_at"], unique: false, name: "password_reset_tokens_expires_idx" },
+    ],
+    relations: [],
+  },
+
+  // ═══════════════════════════════════════════════════════════════════════════
   // AUDIT LOG (security-sensitive operations)
   // Auth events, API key lifecycle, billing changes, submission reviews,
   // cashback approvals, webhook signature failures. NOT routine reads.

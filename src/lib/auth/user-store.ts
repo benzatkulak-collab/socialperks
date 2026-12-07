@@ -1,16 +1,20 @@
 /**
  * Shared user store.
  *
- * Two-tier storage:
- *   1. In-memory Map<email, UserRecord> — synchronous reads, hot path
- *      used by every API route's auth check.
- *   2. Postgres write-through (when DATABASE_URL is set) — durability
- *      across cold starts, multi-instance consistency.
+ * The accounts are the auth_users table (when DATABASE_URL is set). Each
+ * instance also keeps a copy in memory, loaded from that table once, on its
+ * first use, with the seed accounts layered on top.
  *
- * On boot the store hydrates from Postgres first, then layers seed
- * users for any email not yet persisted. Reads are always from the
- * map; writes go to both. Best-effort writes — a Postgres failure
- * doesn't fail the operation, it's just logged.
+ * That copy is this instance's alone. An account made, suspended or given a
+ * new password on another instance after the copy was loaded is not in it, or
+ * is in it as it was. So anything that decides who may do what reads the
+ * table: findUserByEmail, findUserById and the business lookups below, which
+ * also refresh the copy. Writes go to the table first: createUser never writes
+ * over an account that is already there, and updateUser changes only the
+ * columns it is given. Each throws when Postgres fails, so the caller reports
+ * it rather than answering as if it had worked.
+ *
+ * The synchronous getters, listUsers and countUsers read the copy alone.
  */
 
 import { hashPassword } from "./index";
@@ -54,11 +58,39 @@ interface UserRow {
   created_at: string;
 }
 
+/** A timestamp column as an ISO string: postgres.js reads timestamptz as a Date. */
+function isoOrNull(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  return new Date(value as string | Date).toISOString();
+}
+
+/** The account an auth_users row holds. */
+function recordFromRow(row: UserRow): UserRecord {
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    passwordHash: row.password_hash,
+    role: row.role as UserRole,
+    businessId: row.business_id,
+    suspendedAt: isoOrNull(row.suspended_at),
+    suspensionReason: row.suspension_reason,
+    createdAt: isoOrNull(row.created_at) ?? new Date(0).toISOString(),
+  };
+}
+
+/** Keeps a row just read in this instance's copy, and returns its account. */
+function rememberRow(row: UserRow): UserRecord {
+  const record = recordFromRow(row);
+  users.set(record.email.toLowerCase().trim(), record);
+  return record;
+}
+
 /**
- * Best-effort persist. The auth_users table is the durability layer;
- * the in-memory map is always authoritative for synchronous reads
- * within a process. Failures are logged but don't propagate — auth
- * still works against the map.
+ * Writes the whole account, over any row with its email. Used by the seed
+ * accounts and by putUser; failures are logged, never thrown. Route code
+ * writes through createUser and updateUser instead, which never put back an
+ * older copy of an account over a newer row.
  */
 async function persistUser(record: UserRecord): Promise<void> {
   if (!usingDb) return;
@@ -128,17 +160,7 @@ async function hydrateFromDb(): Promise<void> {
     for (const row of result.rows) {
       // Skip if the in-memory store already has this user (seeded admin etc.)
       if (users.has(row.email)) continue;
-      users.set(row.email, {
-        id: row.id,
-        email: row.email,
-        name: row.name,
-        passwordHash: row.password_hash,
-        role: row.role as UserRole,
-        businessId: row.business_id,
-        suspendedAt: row.suspended_at,
-        suspensionReason: row.suspension_reason,
-        createdAt: row.created_at,
-      });
+      users.set(row.email, recordFromRow(row));
     }
   } catch (e) {
     console.error("[user-store] hydrate failed:", e instanceof Error ? e.message : e);
@@ -332,38 +354,181 @@ export function hasUser(email: string): boolean {
   return users.has(email.toLowerCase().trim());
 }
 
-// ─── Write API ──────────────────────────────────────────────────────────────
+// ─── Reads From auth_users ──────────────────────────────────────────────────
+//
+// Each reads the table as it is now, keeps what it finds in this instance's
+// copy, and rejects when Postgres cannot answer: a failed read is never taken
+// for "no such account". Without a database, this instance's accounts are all
+// there are, and they are read from the copy.
 
-export function putUser(record: UserRecord): Promise<void> {
-  users.set(record.email.toLowerCase().trim(), record);
-  // Return the persist promise so durability-critical callers (signup,
-  // password reset) can `await` it. On serverless, a fire-and-forget
-  // write is aborted when the function freezes after the HTTP response,
-  // so the row never reaches Postgres unless the caller awaits. The map
-  // write above is synchronous, so non-awaiting callers still see the
-  // user immediately in-process.
-  return persistUser(record);
+/** The account with this email, or undefined when there is none. */
+export async function findUserByEmail(email: string): Promise<UserRecord | undefined> {
+  await ensureUsersSeeded();
+  const key = email.toLowerCase().trim();
+  if (!usingDb) return users.get(key);
+  const result = await db.query<UserRow>(`SELECT * FROM auth_users WHERE email = $1`, [key]);
+  return result.rows[0] ? rememberRow(result.rows[0]) : undefined;
+}
+
+/** The account with this user id, or undefined when there is none. */
+export async function findUserById(id: string): Promise<UserRecord | undefined> {
+  await ensureUsersSeeded();
+  if (!usingDb) return getUserById(id);
+  const result = await db.query<UserRow>(`SELECT * FROM auth_users WHERE id = $1`, [id]);
+  return result.rows[0] ? rememberRow(result.rows[0]) : undefined;
 }
 
 /**
- * Change an account. The map is updated at once, so this instance sees the
- * change before the promise settles; the promise resolves once the row's
- * write has finished (as putUser's does), so await it before answering:
- * other instances read the account from that row, and on Netlify a write
- * still running when the answer is sent may never reach Postgres. A failed
- * write is logged, never thrown (persistUser).
+ * The account behind each business id, for showing the business's name. A
+ * business with more than one login is its first account, as in
+ * findBusinessAccount. An id with no account is not in the map.
+ */
+export async function findUsersByBusinessIds(
+  businessIds: readonly string[],
+): Promise<Map<string, UserRecord>> {
+  await ensureUsersSeeded();
+  const ids = [...new Set(businessIds)];
+  const found = new Map<string, UserRecord>();
+  if (ids.length === 0) return found;
+  if (!usingDb) {
+    for (const id of ids) {
+      const user = getUserByBusinessId(id);
+      if (user) found.set(id, user);
+    }
+    return found;
+  }
+  const result = await db.query<UserRow>(
+    `SELECT DISTINCT ON (business_id) * FROM auth_users
+      WHERE business_id = ANY($1::text[])
+      ORDER BY business_id, created_at, id`,
+    [ids],
+  );
+  for (const row of result.rows) found.set(row.business_id as string, rememberRow(row));
+  return found;
+}
+
+/**
+ * The business account whose business id ends in these characters (the
+ * /b/[slug] page's slug carries the last 6), the first made when several do.
+ */
+export async function findUserByBusinessIdSuffix(suffix: string): Promise<UserRecord | undefined> {
+  await ensureUsersSeeded();
+  if (!usingDb) return getUserByBusinessIdSuffix(suffix);
+  const result = await db.query<UserRow>(
+    `SELECT * FROM auth_users
+      WHERE business_id IS NOT NULL AND right(business_id, $2::int) = $1
+      ORDER BY created_at, id LIMIT 1`,
+    [suffix, suffix.length],
+  );
+  return result.rows[0] ? rememberRow(result.rows[0]) : undefined;
+}
+
+/**
+ * Loads every account from auth_users into this instance's copy, over what it
+ * held, so listUsers and countUsers then show the accounts other instances
+ * made or changed. Rejects when Postgres fails.
+ */
+export async function reloadUsers(): Promise<void> {
+  await ensureUsersSeeded();
+  if (!usingDb) return;
+  const result = await db.query<UserRow>(`SELECT * FROM auth_users`);
+  for (const row of result.rows) rememberRow(row);
+}
+
+// ─── Write API ──────────────────────────────────────────────────────────────
+
+/**
+ * Makes an account, unless auth_users already has one with its email (or its
+ * id): then "exists", and the account on file is left exactly as it was.
+ * Rejects when Postgres fails, and the account is then not made, here either.
+ */
+export async function createUser(record: UserRecord): Promise<"created" | "exists"> {
+  await ensureUsersSeeded();
+  const key = record.email.toLowerCase().trim();
+  const account = { ...record, email: key };
+  if (!usingDb) {
+    if (users.has(key)) return "exists";
+    users.set(key, account);
+    return "created";
+  }
+  const result = await db.query<{ id: string }>(
+    `INSERT INTO auth_users (
+       id, email, name, password_hash, role, business_id,
+       suspended_at, suspension_reason, created_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     ON CONFLICT DO NOTHING
+     RETURNING id`,
+    [
+      account.id,
+      account.email,
+      account.name,
+      account.passwordHash,
+      account.role,
+      account.businessId,
+      account.suspendedAt,
+      account.suspensionReason,
+      account.createdAt,
+    ],
+  );
+  if (result.rows.length === 0) return "exists";
+  users.set(key, account);
+  return "created";
+}
+
+/**
+ * Writes the whole account, over any account with its email, in this
+ * instance's copy at once and in auth_users by the time the promise resolves.
+ * A failed write is logged, never thrown. For seed and test accounts: it
+ * would put this instance's copy back over changes made elsewhere, so route
+ * code uses createUser and updateUser.
+ */
+export function putUser(record: UserRecord): Promise<void> {
+  users.set(record.email.toLowerCase().trim(), record);
+  return persistUser(record);
+}
+
+/** The fields updateUser may change, and their auth_users columns. */
+const COLUMN_OF = {
+  name: "name",
+  passwordHash: "password_hash",
+  role: "role",
+  businessId: "business_id",
+  suspendedAt: "suspended_at",
+  suspensionReason: "suspension_reason",
+} as const satisfies Record<keyof Omit<UserRecord, "id" | "email" | "createdAt">, string>;
+
+/**
+ * Changes the fields given (null is a value; undefined leaves a field alone)
+ * and nothing else, so a field changed on another instance meanwhile is kept.
+ * Returns the account as it now is, or null when there is no account with
+ * that email. The row is written by the time the promise resolves, so await
+ * it before answering. Rejects when Postgres fails: the change was not made,
+ * and the caller must not answer as if it was.
  */
 export async function updateUser(
   email: string,
   patch: Partial<Omit<UserRecord, "id" | "email" | "createdAt">>
 ): Promise<UserRecord | null> {
+  await ensureUsersSeeded();
   const key = email.toLowerCase().trim();
-  const existing = users.get(key);
-  if (!existing) return null;
-  const updated = { ...existing, ...patch };
-  users.set(key, updated);
-  await persistUser(updated);
-  return updated;
+  const fields = (Object.keys(COLUMN_OF) as (keyof typeof COLUMN_OF)[]).filter(
+    (field) => patch[field] !== undefined,
+  );
+  if (!usingDb) {
+    const existing = users.get(key);
+    if (!existing) return null;
+    const updated = { ...existing, ...Object.fromEntries(fields.map((field) => [field, patch[field]])) };
+    users.set(key, updated);
+    return updated;
+  }
+  if (fields.length === 0) return (await findUserByEmail(key)) ?? null;
+  const result = await db.query<UserRow>(
+    `UPDATE auth_users SET ${fields.map((field, i) => `${COLUMN_OF[field]} = $${i + 2}`).join(", ")}
+      WHERE email = $1
+      RETURNING *`,
+    [key, ...fields.map((field) => patch[field])],
+  );
+  return result.rows[0] ? rememberRow(result.rows[0]) : null;
 }
 
 // ─── Admin Query API ────────────────────────────────────────────────────────

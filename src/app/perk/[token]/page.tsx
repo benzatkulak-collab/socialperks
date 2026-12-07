@@ -3,7 +3,7 @@ import Link from "next/link";
 import { getWallet, hydrateWallets } from "@/lib/perk-wallet";
 import { verifyPerkToken } from "@/lib/security/perk-link";
 import { createSeedData } from "@/lib/seed";
-import { getUserByBusinessId, ensureUsersSeeded } from "@/lib/auth/user-store";
+import { findUsersByBusinessIds } from "@/lib/auth/user-store";
 import { PerkCard, type RedeemablePerk } from "@/components/perk/perk-redeem-client";
 
 // Private magic-link page — never index it.
@@ -21,8 +21,9 @@ async function businessName(businessId: string): Promise<string> {
   const seeded = createSeedData().businesses.find((b) => b.id === businessId);
   if (seeded) return seeded.name;
   try {
-    await ensureUsersSeeded();
-    const user = getUserByBusinessId(businessId);
+    // From auth_users: a business that signed up on another instance is not
+    // in this instance's copy of the accounts.
+    const user = (await findUsersByBusinessIds([businessId])).get(businessId);
     if (user) return user.name;
   } catch {
     /* degrade to a generic label */

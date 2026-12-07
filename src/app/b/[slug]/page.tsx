@@ -7,7 +7,7 @@ import { createSeedData } from "@/lib/seed";
 import { campaignManager } from "@/lib/campaign-state-machine";
 import { ensureBusinessCampaignsLoaded } from "@/lib/campaign-state-machine/persist";
 import { buildBusinessSlug, idFromSlug } from "@/lib/slugs";
-import { getUserByBusinessIdSuffix, ensureUsersSeeded } from "@/lib/auth/user-store";
+import { findUserByBusinessIdSuffix } from "@/lib/auth/user-store";
 import { safeJsonForScript } from "@/lib/security/json-ld";
 
 interface PageProps {
@@ -57,12 +57,12 @@ async function findBusiness(slug: string): Promise<BizProfile | null> {
   if (bySlug) return normalizeBiz(bySlug);
 
   // Real signed-up businesses live in auth_users, not seed. The slug encodes
-  // the last 6 chars of their businessId — resolve the display name from the
-  // user store so a real business isn't rendered as a blank profile.
+  // the last 6 chars of their businessId — resolve the display name from
+  // auth_users (a business that signed up on another instance is not in this
+  // instance's copy) so a real business isn't rendered as a blank profile.
   if (idTail) {
     try {
-      await ensureUsersSeeded();
-      const user = getUserByBusinessIdSuffix(idTail);
+      const user = await findUserByBusinessIdSuffix(idTail);
       if (user?.businessId) {
         return { id: user.businessId, name: user.name, avatar: "🏪", type: "", location: "" };
       }

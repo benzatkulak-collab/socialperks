@@ -12,8 +12,9 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, requireAuth, rateLimit, parseBody, withTiming } from "../../_shared";
-import { ensureUsersSeeded, getUserByEmail } from "@/lib/auth/user-store";
+import { ok, err, requireAuth, rateLimit, parseBody, withTiming, serviceUnavailable } from "../../_shared";
+import { findUserByEmail, type UserRecord } from "@/lib/auth/user-store";
+import { captureError } from "@/lib/monitoring";
 import { createTokenPair, sessionStore } from "@/lib/auth";
 import { audit } from "@/lib/audit-log";
 
@@ -109,8 +110,15 @@ export const POST = withTiming(async (req: NextRequest) => {
     return err("MISSING_FIELDS", "email is required");
   }
 
-  await ensureUsersSeeded();
-  const target = getUserByEmail(body.email);
+  // From auth_users: the role and suspension checked below must be the
+  // account's own, not this instance's copy of them.
+  let target: UserRecord | undefined;
+  try {
+    target = await findUserByEmail(body.email);
+  } catch (e) {
+    captureError(e, { source: "admin.impersonate.lookup" });
+    return serviceUnavailable("The account could not be read right now. Retry shortly.");
+  }
   if (!target) return err("USER_NOT_FOUND", "Target user not found", 404);
 
   // Prevent admin-to-admin impersonation — defense in depth against the

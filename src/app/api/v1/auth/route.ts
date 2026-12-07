@@ -9,6 +9,7 @@
  */
 
 import type { NextRequest, NextResponse } from "next/server";
+import { after } from "next/server";
 import {
   ok,
   err,
@@ -29,29 +30,19 @@ import {
   verifyJWT,
 } from "@/lib/auth";
 import { createSeedData } from "@social-perks/shared/seed";
-import { emailProvider, passwordResetEmail, welcomeEmail } from "@/lib/email";
+import { emailProvider, welcomeEmail } from "@/lib/email";
+import { captureError } from "@/lib/monitoring";
 import { publishEvent } from "@/lib/webhooks/publish";
 import { trackReferralSignup, hydrateReferrals, persistReferral } from "@/lib/referrals";
 import { findByCode, recordConversion } from "@/lib/referrals/codes";
 import {
   ensureUsersSeeded,
-  getUserByEmail,
-  getUserById,
-  hasUser,
-  putUser,
+  findUserByEmail,
+  findUserById,
+  createUser,
   type UserRecord,
 } from "@/lib/auth/user-store";
-
-// ─── Password Reset Tokens ──────────────────────────────────────────────────
-
-interface ResetToken {
-  email: string;
-  token: string;
-  expiresAt: number;
-}
-
-const resetTokens = new Map<string, ResetToken>();
-const RESET_TOKEN_EXPIRY_MS = 60 * 60 * 1000; // 1 hour
+import { sendPasswordReset, completeReset } from "@/lib/auth/password-reset";
 
 // Seeding is delegated to lib/auth/user-store.ts so the admin API can
 // share the same in-memory user records.
@@ -211,11 +202,22 @@ async function renewFromRefreshCookie(req: NextRequest): Promise<Renewal> {
     };
   }
 
-  await ensureSeeded();
-  const account = getUserById(payload.sub);
+  // Read from auth_users, not this instance's copy: the account may have been
+  // made, suspended or changed on another instance since the copy was loaded.
+  let account: UserRecord | undefined;
+  try {
+    account = await findUserById(payload.sub);
+  } catch (e) {
+    // Not known either way. Keep the cookie for a request that can be answered.
+    captureError(e, { source: "auth.refresh.lookup" });
+    return {
+      ok: false,
+      noCookie: false,
+      response: serviceUnavailable("Your session could not be checked right now. Retry shortly."),
+    };
+  }
   if (!account) {
-    // Possibly deleted, possibly a server that failed to load the accounts
-    // table. Keep the cookie for a server that can answer.
+    // No such account. Keep the cookie, as before.
     return {
       ok: false,
       noCookie: false,
@@ -376,12 +378,6 @@ export const POST = withTiming(async (req: NextRequest) => {
         ? (requestedRole as "business" | "influencer")
         : "business";
 
-      await ensureSeeded();
-
-      if (hasUser(sanitizedEmail)) {
-        return err("SIGNUP_FAILED", "Unable to create account. Please try again or use a different email.", 409);
-      }
-
       const passwordHash = await hashPassword(password);
       const userId = `usr_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
       const userRole: UserRecord["role"] = role;
@@ -398,13 +394,21 @@ export const POST = withTiming(async (req: NextRequest) => {
         suspensionReason: null,
         createdAt: new Date().toISOString(),
       };
-      // Await the durable write: on serverless the function freezes after
-      // the response is sent, which would abort a fire-and-forget INSERT and
-      // lose the account. Awaiting guarantees the row is committed to
-      // Postgres before we return. persistUser is best-effort internally
-      // (logs DB failures, never throws), so this won't break signup if the
-      // DB is briefly unavailable — the in-memory record still works.
-      await putUser(record);
+      // auth_users decides whether the email is taken, not this instance's
+      // copy of the accounts: an account made on another instance since the
+      // copy was loaded is not in it. The row is written before the answer
+      // (on serverless a write still running then may be lost), and an
+      // account that could not be written is not answered as made.
+      let made: "created" | "exists";
+      try {
+        made = await createUser(record);
+      } catch (e) {
+        captureError(e, { source: "auth.signup.save" });
+        return serviceUnavailable("Your account could not be created right now. Retry shortly.");
+      }
+      if (made === "exists") {
+        return err("SIGNUP_FAILED", "Unable to create account. Please try again or use a different email.", 409);
+      }
 
       // The session's row is written while the rest of sign-up runs; its token
       // is handed out only once it is (below).
@@ -507,7 +511,16 @@ export const POST = withTiming(async (req: NextRequest) => {
         if (typeof email !== "string" || typeof password !== "string") {
           return err("INVALID_INPUT", "email and password must be strings");
         }
-        const storedUser = getUserByEmail(String(email));
+        // From auth_users: this instance's copy may predate the account, its
+        // password or its suspension.
+        let storedUser: UserRecord | undefined;
+        try {
+          storedUser = await findUserByEmail(email);
+        } catch (e) {
+          // Not known either way: never answered as a wrong password.
+          captureError(e, { source: "auth.login.lookup" });
+          return serviceUnavailable("Signing in could not be completed right now. Retry shortly.");
+        }
         if (storedUser && storedUser.suspendedAt) {
           metrics.increment(METRIC.AUTH_FAILURE, 1, { method: "password", reason: "suspended" });
           return err("ACCOUNT_SUSPENDED", "This account has been suspended. Contact support.", 403);
@@ -706,35 +719,13 @@ export const POST = withTiming(async (req: NextRequest) => {
         );
       }
 
-      // Always return success to prevent email enumeration
       const sanitizedEmail = email.slice(0, 254).toLowerCase().trim();
 
-      const storedUser = getUserByEmail(sanitizedEmail);
-      if (storedUser) {
-        // Generate token
-        const token = crypto.randomUUID().replace(/-/g, "");
-        // Clear any existing tokens for this email
-        resetTokens.forEach((entry, key) => {
-          if (entry.email === sanitizedEmail) resetTokens.delete(key);
-        });
-        resetTokens.set(token, {
-          email: sanitizedEmail,
-          token,
-          expiresAt: Date.now() + RESET_TOKEN_EXPIRY_MS,
-        });
-
-        // Fire-and-forget password reset email. Use the configured site URL
-        // (env-driven) instead of the hardcoded socialperks.app domain so
-        // the link works on whatever host this is actually deployed to.
-        const siteUrl =
-          process.env.NEXT_PUBLIC_SITE_URL ??
-          (process.env.VERCEL_PROJECT_PRODUCTION_URL
-            ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
-            : "https://socialperks.app");
-        const resetLink = `${siteUrl}/reset-password?token=${token}`;
-        const resetEmail = passwordResetEmail(storedUser.name, resetLink);
-        emailProvider.send({ to: sanitizedEmail, ...resetEmail }).catch((e: unknown) => console.error("[Email] Password reset email failed:", e instanceof Error ? e.message : e));
-      }
+      // The answer is the same, and given at once, whether or not the email
+      // has an account: the account is looked up, and its link made and
+      // emailed, after the answer. after() keeps the function running until
+      // that is done; sendPasswordReset reports what fails.
+      after(() => sendPasswordReset(sanitizedEmail));
 
       return ok({
         message: "If an account with that email exists, a password reset link has been sent.",
@@ -758,23 +749,19 @@ export const POST = withTiming(async (req: NextRequest) => {
         return err("INVALID_INPUT", "Password must be 128 characters or less");
       }
 
-      const resetEntry = resetTokens.get(resetToken);
-      if (!resetEntry || Date.now() > resetEntry.expiresAt) {
-        resetTokens.delete(resetToken);
+      // The link may have been sent by another instance, so it is read from
+      // the database; using it up and setting the password are one statement,
+      // which changes nothing else about the account.
+      let resetEmail: string | null;
+      try {
+        resetEmail = await completeReset(resetToken, await hashPassword(newPassword));
+      } catch (e) {
+        captureError(e, { source: "auth.confirm_reset" });
+        return serviceUnavailable("Your password could not be changed right now. Retry shortly.");
+      }
+      if (!resetEmail) {
         return err("INVALID_TOKEN", "Reset token is invalid or expired", 401);
       }
-
-      const storedUser = getUserByEmail(resetEntry.email);
-      if (!storedUser) {
-        resetTokens.delete(resetToken);
-        return err("USER_NOT_FOUND", "User not found", 404);
-      }
-
-      storedUser.passwordHash = await hashPassword(newPassword);
-      // Await so the new password hash is durably persisted before responding
-      // (serverless aborts fire-and-forget writes after the response).
-      await putUser(storedUser);
-      resetTokens.delete(resetToken);
 
       return ok({
         message: "Password has been reset successfully. You can now log in with your new password.",

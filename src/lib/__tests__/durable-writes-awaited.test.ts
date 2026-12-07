@@ -66,8 +66,12 @@ interface Write {
 }
 
 const WRITES: Write[] = [
-  { what: "an account's auth_users row (persistUser)", call: /(?<![\w.])persistUser\(/, atLeast: 6 },
-  { what: "an account's change (updateUser)", call: /(?<![\w.])(?:mod\.)?updateUser\(/, atLeast: 6 },
+  // Seed accounts and putUser: the routes write accounts through createUser and updateUser.
+  { what: "an account's auth_users row (persistUser)", call: /(?<![\w.])persistUser\(/, atLeast: 5 },
+  { what: "a new account's auth_users row (createUser)", call: /(?<![\w.])createUser\(/, atLeast: 2 },
+  // The founder's account tools, the fraud agent's suspension and a reset without a database.
+  { what: "an account's change (updateUser)", call: /(?<![\w.])(?:mod\.)?updateUser\(/, atLeast: 4 },
+  { what: "a new password from a reset link (completeReset)", call: /(?<![\w.])completeReset\(/, atLeast: 2 },
   { what: "a month's usage row (persistUsageDelta)", call: /(?<![\w.])persistUsageDelta\(/, atLeast: 3 },
   {
     what: "a completion's usage (recordCompletion)",
