@@ -7,8 +7,9 @@
  * reads it on any instance. On Netlify a write still running when the answer
  * is sent may never reach Postgres.
  *
- * Only the database is faked: the audit row's write waits on a promise each
- * test releases. All ids, names and emails here are made up.
+ * Only the database is faked: it holds the two accounts' auth_users rows, and
+ * the audit row's write waits on a promise each test releases. All ids, names
+ * and emails here are made up.
  */
 
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
@@ -28,7 +29,7 @@ vi.mock("@/lib/monitoring", () => ({ captureError: vi.fn() }));
 import { POST as startImpersonating, DELETE as stopImpersonating } from "../impersonate/route";
 import { GET as readAuditLog } from "../audit/route";
 import { signJWT } from "@/lib/auth";
-import { ensureUsersSeeded, putUser, type UserRecord } from "@/lib/auth/user-store";
+import { ensureUsersSeeded, type UserRecord } from "@/lib/auth/user-store";
 
 const ADMIN_ID = "usr_test_audit_rows_admin";
 
@@ -39,9 +40,25 @@ const ok = { rows: [], rowCount: 0, duration: 0 };
 
 let ip = 0;
 
+/** An account's auth_users row, for the route's read of it by email. */
+function accountRow(email: unknown): Record<string, unknown> | undefined {
+  const found = [customer, otherAdmin].find((a) => a.email === email);
+  return found && {
+    id: found.id,
+    email: found.email,
+    name: found.name,
+    password_hash: found.passwordHash,
+    role: found.role,
+    business_id: found.businessId,
+    suspended_at: found.suspendedAt,
+    suspension_reason: found.suspensionReason,
+    created_at: found.createdAt,
+  };
+}
+
 /**
- * Every query finds nothing, except that a write of audit_log waits until
- * `release()` is called. `writes` holds each write's parameters.
+ * Every query finds nothing but the two accounts, and a write of audit_log
+ * waits until `release()` is called. `writes` holds each write's parameters.
  */
 function holdAuditWrites(): { writes: unknown[][]; release: () => void } {
   const writes: unknown[][] = [];
@@ -56,6 +73,8 @@ function holdAuditWrites(): { writes: unknown[][]; release: () => void } {
     }
     // The audit viewer's count query reads a count.
     if (/count\(\*\)/i.test(sql)) return { rows: [{ count: "0" }], rowCount: 1, duration: 0 };
+    const row = /^\s*select \* from auth_users where email = \$1/i.test(sql) ? accountRow(params?.[0]) : undefined;
+    if (row) return { rows: [row], rowCount: 1, duration: 0 };
     return ok;
   });
   return { writes, release };
@@ -127,8 +146,6 @@ const otherAdmin = account("usr_test_audit_rows_other_admin", "audit-rows-other-
 beforeAll(async () => {
   dbQuery.mockResolvedValue(ok);
   await ensureUsersSeeded();
-  await putUser(customer);
-  await putUser(otherAdmin);
 });
 
 beforeEach(() => {

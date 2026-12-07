@@ -26,8 +26,9 @@
  *     every 5 minutes, and an instance looks up at most 10 tokens it does not
  *     hold at once, then 1 a second; past that it answers 503 to retry.
  *
- * Two instances share one fake auth_sessions table, which understands only
- * the statements the session store sends; everything else is the real code,
+ * Two instances share one fake auth_sessions table and one fake auth_users
+ * table, which understand only the statements the session store and the user
+ * store send; everything else is the real code,
  * loaded once per instance the way a new instance loads it. All tokens, ids,
  * emails and passwords here are made up.
  */
@@ -63,8 +64,36 @@ let readsFail = false;
 /** How many times the instances have read auth_sessions. */
 let readCount = 0;
 
-/** Answer a statement about auth_sessions from `table`, as Postgres would; anything else finds nothing. */
+/** The auth_users table every instance in a test reads and writes. */
+let accounts: Record<string, unknown>[] = [];
+
+/** Answer a statement the user store sends about auth_users from `accounts`, or undefined for any other. */
+function accountsAnswer(sql: string, params: unknown[]) {
+  const found = (rows: Record<string, unknown>[]) => ({ rows, rowCount: rows.length, duration: 0 });
+  if (/^\s*select \* from auth_users where email = \$1/i.test(sql)) return found(accounts.filter((r) => r.email === params[0]));
+  if (/^\s*select \* from auth_users where id = \$1/i.test(sql)) return found(accounts.filter((r) => r.id === params[0]));
+  if (/^\s*insert into auth_users\b/i.test(sql)) {
+    const [id, email, name, password_hash, role, business_id, suspended_at, suspension_reason, created_at] = params;
+    const row = { id, email, name, password_hash, role, business_id, suspended_at, suspension_reason, created_at };
+    const at = accounts.findIndex((r) => r.email === email || r.id === id);
+    // createUser: never over an account that is there.
+    if (/on conflict do nothing/i.test(sql)) {
+      if (at >= 0) return found([]);
+      accounts.push(row);
+      return found([{ id }]);
+    }
+    // putUser: the whole account, over any with its email.
+    if (at >= 0) accounts[at] = row;
+    else accounts.push(row);
+    return found([]);
+  }
+  return undefined;
+}
+
+/** Answer a statement about auth_sessions from `table`, or about auth_users from `accounts`, as Postgres would; anything else finds nothing. */
 async function database(sql: string, params: unknown[] = []) {
+  const account = accountsAnswer(sql, params);
+  if (account) return account;
   const statement = readAuthSessionsStatement(sql, params);
   if (statement.kind === "insert" || statement.kind === "delete") {
     if (writesHang) await new Promise(() => {});
@@ -202,6 +231,7 @@ const tokensIn = (body: unknown) => JSON.stringify(body).match(/\b[0-9a-f]{64}\b
 
 beforeEach(() => {
   table = [];
+  accounts = [];
   writesFail = false;
   writesHang = false;
   readsFail = false;

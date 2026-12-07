@@ -228,7 +228,7 @@ describe.skipIf(!SERVER)("accounts on two instances that share one Postgres", ()
   });
 
   describe("sign-up", () => {
-    it("refuses an email that has an account made on another instance, and leaves that account as it was", async () => {
+    it("refuses an email that has an account made on another instance", async () => {
       const email = newEmail();
       expect((await signup(a, email, "first-made-up-password")).status).toBe(201);
       const before = await storedAccount(email);
@@ -237,9 +237,7 @@ describe.skipIf(!SERVER)("accounts on two instances that share one Postgres", ()
 
       expect(second.status).toBe(409);
       expect(second.json.error.code).toBe("SIGNUP_FAILED");
-      const after = await storedAccount(email);
-      expect(after).toEqual(before);
-      expect(await verifyPassword("first-made-up-password", after.password_hash)).toBe(true);
+      expect(await storedAccount(email)).toEqual(before);
     });
 
     it("a sign-up whose write fails is answered 503, never as an account made", async () => {
