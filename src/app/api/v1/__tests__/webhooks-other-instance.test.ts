@@ -60,6 +60,8 @@ let endpoints: Row[] = [];
 let deliveries: Row[] = [];
 /** While true, every webhook statement fails as a dropped connection does. */
 let webhooksFail = false;
+/** While true, only the statements that record a send's attempt or result fail. */
+let attemptWritesFail = false;
 
 /** The statements storage.ts sends (none before webhooks were kept in the database). */
 const SQL = (storage as Partial<typeof storage>).WEBHOOK_SQL;
@@ -77,6 +79,9 @@ async function database(sql: string, params: unknown[] = []) {
     return answer([]);
   }
   if (webhooksFail) throw new Error("connection terminated");
+  if (attemptWritesFail && [SQL.claimAttempt, SQL.recordSuccess, SQL.recordFailure].includes(sql as never)) {
+    throw new Error("connection terminated");
+  }
 
   switch (sql) {
     case SQL.insertEndpoint: {
@@ -263,6 +268,7 @@ beforeEach(() => {
   endpoints = [];
   deliveries = [];
   webhooksFail = false;
+  attemptWritesFail = false;
   sent = [];
   receiverAnswers = async () => new Response("thanks", { status: 200 });
   dbQuery.mockReset();
@@ -458,5 +464,22 @@ describe("when the database fails", () => {
     expect((await b.remove(webhook.id)).status).toBe(503);
     expect((await b.deliveries(webhook.id)).status).toBe(503);
     expect((await b.retry(deliveryId)).status).toBe(503);
+  });
+
+  it("a retry whose attempt cannot be recorded answers 503, and sends nothing", async () => {
+    const a = await startInstance();
+    await registerOn(a);
+    receiverAnswers = async () => new Response("down", { status: 500, statusText: "Internal Server Error" });
+    await a.publish("campaign.created", { campaignId: "cmp_made_up_7" }, BIZ);
+    const deliveryId = deliveries[0].id as string;
+    attemptWritesFail = true;
+    const b = await startInstance();
+
+    const res = await b.retry(deliveryId);
+
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Retry-After")).toBeTruthy();
+    expect(sent).toHaveLength(1);
+    expect(deliveries[0]).toMatchObject({ status: "failed", attempts: 1 });
   });
 });
