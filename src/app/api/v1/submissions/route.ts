@@ -31,7 +31,7 @@ import {
   ensureCampaignLoadedChecked,
   ensureBusinessCampaignsLoaded,
 } from "@/lib/campaign-state-machine/persist";
-import { eventPublisher } from "@/lib/realtime/publisher";
+import { publishEvent } from "@/lib/webhooks/publish";
 import { captureError } from "@/lib/monitoring";
 
 // ─── GET ────────────────────────────────────────────────────────────────────
@@ -279,7 +279,7 @@ export const POST = withTiming(async (req: NextRequest) => {
   const campaignState = campaignManager.getState(cv.data);
   const campaignBusinessId = campaignState?.businessId;
   // The campaign's name, as stored, so the business's bell can say which campaign.
-  eventPublisher.publish(
+  publishEvent(
     "submission.created",
     { submissionId: result.data!.id, campaignId: cv.data, campaignName: campaignState?.name },
     campaignBusinessId,

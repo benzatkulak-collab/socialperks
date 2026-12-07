@@ -309,7 +309,39 @@ export const SCHEMA = {
   },
 
   // ═══════════════════════════════════════════════════════════════════════════
+  // AGENT AUTHORIZATIONS
+  // An owner's approval of an agent, until the agent exchanges its code for an
+  // API key (src/lib/auth/agent-auth.ts). Holds the code's SHA-256, never the
+  // code, and no key: the key is made at the exchange. Rows are deleted a day
+  // after they were made. business_id is the app's business id (text, no
+  // foreign key), like api_keys.
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  agent_authorizations: {
+    columns: {
+      code_hash: { type: "varchar(100)", nullable: false },
+      business_id: { type: "text", nullable: false },
+      approved_by: { type: "varchar(100)", nullable: false },
+      agent_name: { type: "varchar(255)", nullable: false },
+      scope: { type: "text[]", nullable: false },
+      redirect_uri: { type: "text", nullable: false },
+      expires_at: { type: "timestamptz", nullable: false },
+      used_at: { type: "timestamptz", nullable: true },
+      api_key_id: { type: "uuid", nullable: true },
+      created_at: { type: "timestamptz", nullable: false, default: "now()" },
+    },
+    indexes: [
+      { columns: ["code_hash"], unique: true, name: "agent_authorizations_code_hash_unique" },
+      { columns: ["created_at"], unique: false, name: "agent_authorizations_created_at_idx" },
+    ],
+    relations: [],
+  },
+
+  // ═══════════════════════════════════════════════════════════════════════════
   // WEBHOOKS
+  // Unused: webhook_endpoints and webhook_deliveries (below) replaced it. Its
+  // business_id is a uuid, which cannot hold the app's business ids, and it
+  // never held a row.
   // ═══════════════════════════════════════════════════════════════════════════
 
   webhooks: {
@@ -339,6 +371,70 @@ export const SCHEMA = {
     ],
     relations: [
       { type: "many-to-one", table: "businesses", foreignKey: "business_id", description: "Webhook belongs to a business" },
+    ],
+  },
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // WEBHOOK ENDPOINTS AND DELIVERIES
+  // A business's registered webhooks, and each send to them
+  // (src/lib/webhooks). In the database so every serverless instance lists,
+  // changes and delivers the same ones. business_id is the app's business id
+  // (text, no foreign key), like api_keys. A delivery's row is deleted 30
+  // days after it was made, when its endpoint gets a new one.
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  webhook_endpoints: {
+    columns: {
+      id: { type: "varchar(100)", nullable: false },
+      business_id: { type: "text", nullable: false },
+      url: { type: "text", nullable: false },
+      events: { type: "text[]", nullable: false },
+      secret: { type: "varchar(255)", nullable: false },
+      status: { type: "varchar(50)", nullable: false, default: "'active'" },
+      failure_count: { type: "int", nullable: false, default: "0" },
+      last_triggered_at: { type: "timestamptz", nullable: true },
+      last_success_at: { type: "timestamptz", nullable: true },
+      last_failure_at: { type: "timestamptz", nullable: true },
+      created_at: { type: "timestamptz", nullable: false, default: "now()" },
+      updated_at: { type: "timestamptz", nullable: false, default: "now()" },
+    },
+    indexes: [
+      { columns: ["id"], unique: true, name: "webhook_endpoints_pkey" },
+      { columns: ["business_id", "status"], unique: false, name: "webhook_endpoints_business_status_idx" },
+    ],
+    relations: [
+      { type: "one-to-many", table: "webhook_deliveries", foreignKey: "webhook_id", description: "Endpoint has many deliveries" },
+    ],
+  },
+
+  webhook_deliveries: {
+    columns: {
+      id: { type: "varchar(100)", nullable: false },
+      webhook_id: {
+        type: "varchar(100)",
+        nullable: false,
+        references: { table: "webhook_endpoints", column: "id", onDelete: "CASCADE" },
+      },
+      business_id: { type: "text", nullable: false },
+      event_type: { type: "varchar(100)", nullable: false },
+      payload: { type: "jsonb", nullable: true },
+      status: { type: "varchar(50)", nullable: false, default: "'pending'" },
+      status_code: { type: "int", nullable: true },
+      attempts: { type: "int", nullable: false, default: "0" },
+      max_attempts: { type: "int", nullable: false, default: "6" },
+      next_retry_at: { type: "timestamptz", nullable: true },
+      response: { type: "text", nullable: true },
+      error: { type: "text", nullable: true },
+      created_at: { type: "timestamptz", nullable: false, default: "now()" },
+      delivered_at: { type: "timestamptz", nullable: true },
+    },
+    indexes: [
+      { columns: ["id"], unique: true, name: "webhook_deliveries_pkey" },
+      { columns: ["webhook_id", "created_at"], unique: false, name: "webhook_deliveries_webhook_created_idx" },
+      { columns: ["status", "next_retry_at"], unique: false, name: "webhook_deliveries_status_retry_idx" },
+    ],
+    relations: [
+      { type: "many-to-one", table: "webhook_endpoints", foreignKey: "webhook_id", description: "Delivery belongs to an endpoint" },
     ],
   },
 

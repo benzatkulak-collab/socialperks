@@ -340,7 +340,14 @@ export function generateSQL(): string {
   // (The v1 launched_campaigns / perk_wallets tables were dropped; their durable
   // replacements — launched_campaign_state / perk_wallet_entries — are TEXT-keyed
   // and tenant-scoped in application code, not via Postgres RLS.)
-  const rlsTables = ["api_keys", "webhooks", "platform_connections"];
+  const rlsTables = [
+    "api_keys",
+    "webhooks",
+    "platform_connections",
+    "agent_authorizations",
+    "webhook_endpoints",
+    "webhook_deliveries",
+  ];
 
   for (const tableName of rlsTables) {
     // Only apply if the table exists in the schema
