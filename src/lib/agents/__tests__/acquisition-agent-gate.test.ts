@@ -166,6 +166,38 @@ describe("acquisition agent — per-run send cap", () => {
   });
 });
 
+describe("acquisition agent — decision meta fields", () => {
+  it("meta.referred is false for a whitespace-only referrer that earns no bonus", async () => {
+    // scoreLead guards with `.trim().length > 0`, so "   " earns no +0.30 bonus.
+    // Before the fix, meta.referred used Boolean(lead.referrer), which is true for
+    // whitespace strings — the admin UI would show referred:true while the score
+    // didn't reflect it.
+    LEADS = [
+      {
+        email: "ws@example.com",
+        business_name: null,
+        city: null,
+        vertical: "other",
+        referrer: "   ",
+        created_at: new Date(NOW.getTime() - 5 * 86_400_000).toISOString(),
+      },
+    ];
+
+    const decisions = await run(false, 25);
+
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0].meta.referred).toBe(false);
+    // Confidence must reflect no referral bonus (base 0.30 only)
+    expect(decisions[0].confidence).toBeCloseTo(0.3);
+  });
+
+  it("meta.referred is true for a real referrer string", async () => {
+    LEADS = [hotLead(0)];
+    const decisions = await run(false, 25);
+    expect(decisions[0].meta.referred).toBe(true);
+  });
+});
+
 describe("acquisition agent — outbound copy compliance", () => {
   it("never offers a perk for a review (Google/Yelp/TripAdvisor reviews are banned)", async () => {
     LEADS = [hotLead(0)];
