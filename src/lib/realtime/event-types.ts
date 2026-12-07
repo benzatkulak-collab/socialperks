@@ -1,6 +1,6 @@
 /**
- * The events the server publishes to /api/v1/events: every
- * eventPublisher.publish call under src/app/api/v1. useRealtime listens for
+ * The events the server publishes to /api/v1/events: every publishEvent
+ * call under src/app/api/v1. useRealtime listens for
  * all of them, so a "*" subscriber hears each one. The stream names every
  * event (`event: submission.created`), and an EventSource passes a named
  * event only to a listener for that name.

@@ -15,6 +15,7 @@ import {
   paginate,
   tryGetStore,
 } from "./shared";
+import { jsonbObject } from "../jsonb";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -70,6 +71,15 @@ export interface UserFilter {
 
 // ─── Repository ─────────────────────────────────────────────────────────────
 
+/**
+ * A users row as the code uses it. preferences is written as JSON text cast
+ * to jsonb (see src/lib/db/jsonb.ts); a row written before that holds it as
+ * a JSON string, and reads as the object all the same.
+ */
+function fromDb(row: UserRow): UserRow {
+  return { ...row, preferences: jsonbObject(row.preferences) ?? {} };
+}
+
 export class UserRepository
   implements Repository<UserRow, CreateUserInput, UpdateUserInput>
 {
@@ -87,7 +97,7 @@ export class UserRepository
       `SELECT * FROM users WHERE id = $1 AND deleted_at IS NULL`,
       [id],
     );
-    return result.rows[0] ?? null;
+    return result.rows[0] ? fromDb(result.rows[0]) : null;
   }
 
   async findByEmail(email: string): Promise<UserRow | null> {
@@ -104,7 +114,7 @@ export class UserRepository
       `SELECT * FROM users WHERE email = $1 AND deleted_at IS NULL LIMIT 1`,
       [email],
     );
-    return result.rows[0] ?? null;
+    return result.rows[0] ? fromDb(result.rows[0]) : null;
   }
 
   async findMany(
@@ -183,7 +193,7 @@ export class UserRepository
     );
 
     return {
-      data: dataResult.rows,
+      data: dataResult.rows.map(fromDb),
       total,
       page,
       perPage,
@@ -226,7 +236,7 @@ export class UserRepository
     }
 
     const result = await db.query<UserRow>(
-      `INSERT INTO users (id, email, name, password_hash, role, business_id, influencer_id, avatar_url, email_verified, email_verified_at, last_login_at, preferences, created_at, updated_at, deleted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
+      `INSERT INTO users (id, email, name, password_hash, role, business_id, influencer_id, avatar_url, email_verified, email_verified_at, last_login_at, preferences, created_at, updated_at, deleted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::jsonb, $13, $14, $15) RETURNING *`,
       [
         id,
         input.email,
@@ -245,7 +255,7 @@ export class UserRepository
         null,
       ],
     );
-    return result.rows[0];
+    return fromDb(result.rows[0]);
   }
 
   async update(id: string, input: UpdateUserInput): Promise<UserRow | null> {
@@ -302,7 +312,7 @@ export class UserRepository
       params.push(input.last_login_at);
     }
     if (input.preferences !== undefined) {
-      sets.push(`preferences = $${idx++}`);
+      sets.push(`preferences = $${idx++}::text::jsonb`);
       params.push(JSON.stringify(input.preferences));
     }
 
@@ -316,7 +326,7 @@ export class UserRepository
       `UPDATE users SET ${sets.join(", ")} WHERE id = $${idx} AND deleted_at IS NULL RETURNING *`,
       params,
     );
-    return result.rows[0] ?? null;
+    return result.rows[0] ? fromDb(result.rows[0]) : null;
   }
 
   async delete(id: string): Promise<boolean> {

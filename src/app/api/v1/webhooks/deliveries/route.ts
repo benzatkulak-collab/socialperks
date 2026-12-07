@@ -1,6 +1,10 @@
 /**
  * GET  /api/v1/webhooks/deliveries — List deliveries for a webhook
  * POST /api/v1/webhooks/deliveries — Retry a specific failed delivery
+ *
+ * Deliveries are kept in the database, so one made on any instance is listed
+ * and retried here. When the database fails or does not answer, each method
+ * answers 503 with Retry-After, never "not found" for what could not be read.
  */
 
 import type { NextRequest } from "next/server";
@@ -12,11 +16,23 @@ import {
   parseBody,
   getQuery,
   withTiming,
+  serviceUnavailable,
   type AuthUser,
 } from "../../_shared";
 import { NextResponse } from "next/server";
 import { webhookStore } from "@/lib/webhooks";
 import { validateId, validateNumber, validateEnum } from "@/lib/security/validate";
+
+const UNREADABLE = "Webhook deliveries cannot be read right now. Retry shortly.";
+
+/** The store's answer; `failed` if the database failed or did not answer. */
+async function fromStore<T>(work: () => Promise<T>): Promise<{ failed: false; value: T } | { failed: true }> {
+  try {
+    return { failed: false, value: await work() };
+  } catch {
+    return { failed: true };
+  }
+}
 
 // ─── GET ────────────────────────────────────────────────────────────────────
 
@@ -42,7 +58,9 @@ export const GET = withTiming(async (req: NextRequest) => {
   if (!idVal.success) return err("INVALID_WEBHOOK_ID", idVal.error, 400);
 
   // Verify ownership
-  const webhook = webhookStore.getWebhook(idVal.data);
+  const read = await fromStore(() => webhookStore.getWebhook(idVal.data));
+  if (read.failed) return serviceUnavailable(UNREADABLE);
+  const webhook = read.value;
   if (!webhook || webhook.businessId !== user.businessId) {
     return err("NOT_FOUND", "Webhook not found", 404);
   }
@@ -68,7 +86,9 @@ export const GET = withTiming(async (req: NextRequest) => {
     limit = lv.data;
   }
 
-  const deliveries = webhookStore.getDeliveries(idVal.data, { status, limit });
+  const listed = await fromStore(() => webhookStore.getDeliveries(idVal.data, { status, limit }));
+  if (listed.failed) return serviceUnavailable(UNREADABLE);
+  const deliveries = listed.value;
 
   return ok({ deliveries, total: deliveries.length });
 });
@@ -94,12 +114,16 @@ export const POST = withTiming(async (req: NextRequest) => {
   if (!idVal.success) return err("INVALID_DELIVERY_ID", idVal.error, 400);
 
   // Get the delivery and verify ownership via the webhook
-  const delivery = webhookStore.getDelivery(idVal.data);
+  const read = await fromStore(async () => {
+    const delivery = await webhookStore.getDelivery(idVal.data);
+    return { delivery, webhook: delivery ? await webhookStore.getWebhook(delivery.webhookId) : null };
+  });
+  if (read.failed) return serviceUnavailable(UNREADABLE);
+  const { delivery, webhook } = read.value;
   if (!delivery) {
     return err("NOT_FOUND", "Delivery not found", 404);
   }
 
-  const webhook = webhookStore.getWebhook(delivery.webhookId);
   if (!webhook || webhook.businessId !== user.businessId) {
     return err("NOT_FOUND", "Delivery not found", 404);
   }
@@ -113,7 +137,9 @@ export const POST = withTiming(async (req: NextRequest) => {
     );
   }
 
-  const result = await webhookStore.attemptDelivery(idVal.data);
+  const retried = await fromStore(() => webhookStore.attemptDelivery(idVal.data, { manual: true }));
+  if (retried.failed) return serviceUnavailable("The retry could not be recorded. Retry shortly.");
+  const result = retried.value;
   if (!result) {
     return err("RETRY_FAILED", "Failed to retry delivery", 500);
   }

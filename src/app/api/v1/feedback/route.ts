@@ -58,15 +58,15 @@ export async function POST(req: NextRequest) {
     // failed and was answered "recorded".
     const id = crypto.randomUUID();
     try {
+      // data goes in as JSON text cast to jsonb, or it is stored as a JSON
+      // string (see src/lib/db/jsonb.ts). ip_address holds at most 50.
       await db.query(
         `INSERT INTO analytics_events (id, type, entity_id, entity_type, data, source, ip_address, user_agent)
-         VALUES ($1, $2, $1, 'feedback', $3::jsonb, 'feedback', $4, $5)`,
+         VALUES ($1, $2, $1, 'feedback', $3::text::jsonb, 'feedback', $4, $5)`,
         [
           id,
           `feedback.${type}`,
-          // The object itself: postgres.js serializes a jsonb parameter, so a
-          // string here would be saved as one JSON string, not an object.
-          { score, message, context: body.context ?? null },
+          JSON.stringify({ score, message, context: body.context ?? null }),
           ip,
           req.headers.get("user-agent"),
         ],

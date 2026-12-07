@@ -332,11 +332,12 @@ class SessionStore {
    * none. A session this instance ended, or wrote or read since `readAt` (in
    * the same millisecond included), is newer than the answer and is kept.
    *
-   * Milliseconds are fine-grained enough here (the API-key store's business
-   * list read is another matter): a session is read only by its token, one
-   * read at a time (`lookups`), and again only once its copy is
+   * Milliseconds are fine-grained enough here: a session is read only by its
+   * token, one read at a time (`lookups`), and again only once its copy is
    * SESSION_RECHECK_MS old, so no two reads of one token start in the same
-   * millisecond.
+   * millisecond. The API-key store reads a key both by its prefix and with
+   * its business's keys, two reads that can, so it orders them by a count
+   * instead (stampNow, src/lib/auth/api-keys.ts).
    */
   applyAnswer(token: string, row: Session | null, readAt: number): void {
     if (this.ended.has(token)) return;

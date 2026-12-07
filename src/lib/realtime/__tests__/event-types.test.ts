@@ -4,9 +4,12 @@
  * type that something publishes but the list leaves out never reaches a "*"
  * subscriber.
  *
- * This reads every `eventPublisher.publish(...)` call under src (tests
- * aside) with the TypeScript parser, takes the event type it passes, and
- * checks it against the list. The type must be written out: a string, or a
+ * This reads every `publishEvent(...)` call under src (tests aside) with
+ * the TypeScript parser, takes the event type it passes, and checks it
+ * against the list. publishEvent (src/lib/webhooks/publish.ts) is the one
+ * way a route publishes: it feeds the live stream and the business's
+ * webhooks, so a route calling `eventPublisher.publish(...)` directly would
+ * reach the live stream but no webhook, and fails the test too. The type must be written out: a string, or a
  * variable whose value is written out in the same file (as in
  * `const eventType = ok ? "submission.approved" : "submission.rejected"`).
  * A call whose type cannot be read that way fails the test too.
@@ -47,7 +50,29 @@ function valuesOf(node: ts.Expression): string[] | null {
   return null;
 }
 
-function publishCalls(where: string, text: string): PublishCall[] {
+/** The one file that may call eventPublisher.publish: publishEvent's own. */
+const FORWARDER = path.join("src", "lib", "webhooks", "publish.ts");
+
+/** `eventPublisher.publish(...)` */
+function isDirectPublish(node: ts.CallExpression): boolean {
+  return (
+    ts.isPropertyAccessExpression(node.expression) &&
+    node.expression.name.text === "publish" &&
+    ts.isIdentifier(node.expression.expression) &&
+    node.expression.expression.text === "eventPublisher"
+  );
+}
+
+/** `publishEvent(...)` */
+function isPublishEvent(node: ts.CallExpression): boolean {
+  return ts.isIdentifier(node.expression) && node.expression.text === "publishEvent";
+}
+
+function publishCalls(
+  where: string,
+  text: string,
+  which: (node: ts.CallExpression) => boolean = isPublishEvent,
+): PublishCall[] {
   const source = ts.createSourceFile(where, text, ts.ScriptTarget.Latest, true);
   const declarations = new Map<string, ts.Expression>();
   const calls: Array<{ node: ts.CallExpression }> = [];
@@ -56,13 +81,7 @@ function publishCalls(where: string, text: string): PublishCall[] {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
       declarations.set(node.name.text, node.initializer);
     }
-    if (
-      ts.isCallExpression(node) &&
-      ts.isPropertyAccessExpression(node.expression) &&
-      node.expression.name.text === "publish" &&
-      ts.isIdentifier(node.expression.expression) &&
-      node.expression.expression.text === "eventPublisher"
-    ) {
+    if (ts.isCallExpression(node) && which(node)) {
       calls.push({ node });
     }
     node.forEachChild(visit);
@@ -86,11 +105,12 @@ function publishCalls(where: string, text: string): PublishCall[] {
 describe("the publish-call reader", () => {
   it("reads a written-out type, a variable's written-out values, and flags anything else", () => {
     const fixture = [
-      'eventPublisher.publish("perk.redeemed", {}, biz);',
+      'publishEvent("perk.redeemed", {}, biz);',
       'const eventType = decision === "approve" ? "submission.approved" : "submission.rejected";',
-      "eventPublisher.publish(eventType, {}, biz);",
-      "eventPublisher.publish(kindOf(x), {}, biz);",
-      'other.publish("not.an.event", {});',
+      "publishEvent(eventType, {}, biz);",
+      "publishEvent(kindOf(x), {}, biz);",
+      'other.publishEvent("not.an.event", {});',
+      'eventPublisher.publish("direct.event", {}, biz);',
     ].join("\n");
     expect(publishCalls("fixture.ts", fixture)).toEqual([
       { where: "fixture.ts:1", types: ["perk.redeemed"] },
@@ -98,17 +118,33 @@ describe("the publish-call reader", () => {
       { where: "fixture.ts:4", types: null },
     ]);
   });
+
+  it("finds a direct eventPublisher.publish call when asked for those", () => {
+    const fixture = ['publishEvent("perk.redeemed", {}, biz);', 'eventPublisher.publish("direct.event", {}, biz);'].join("\n");
+    expect(publishCalls("fixture.ts", fixture, isDirectPublish)).toEqual([
+      { where: "fixture.ts:2", types: ["direct.event"] },
+    ]);
+  });
 });
 
 describe("REALTIME_EVENT_TYPES", () => {
   const SRC = path.join(process.cwd(), "src");
-  const calls = sourceFiles(SRC).flatMap((file) => {
-    const text = readFileSync(file, "utf8");
-    return text.includes("eventPublisher.publish(") ? publishCalls(path.relative(process.cwd(), file), text) : [];
-  });
+  const files = sourceFiles(SRC).map((file) => ({
+    where: path.relative(process.cwd(), file),
+    text: readFileSync(file, "utf8"),
+  }));
+  const calls = files.flatMap(({ where, text }) => (text.includes("publishEvent(") ? publishCalls(where, text) : []));
 
   it("finds the publishers", () => {
     expect(calls.length).toBeGreaterThanOrEqual(8);
+  });
+
+  it("every publisher goes through publishEvent, so its webhooks hear it too", () => {
+    const direct = files
+      .filter(({ where, text }) => where !== FORWARDER && text.includes("eventPublisher.publish("))
+      .flatMap(({ where, text }) => publishCalls(where, text, isDirectPublish))
+      .map((c) => c.where);
+    expect(direct).toEqual([]);
   });
 
   it("can read the type of every publish call", () => {

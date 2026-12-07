@@ -6,6 +6,7 @@ import {
   KNOWN_EVENT_TYPES,
 } from "../index";
 import { eventPublisher } from "@/lib/realtime/publisher";
+import { publishEvent, _webhookWorkSettled } from "../publish";
 
 describe("Webhook Delivery System", () => {
   beforeEach(() => {
@@ -22,8 +23,8 @@ describe("Webhook Delivery System", () => {
   // ─────────────────────────────────────────────────────────────────────────
 
   describe("registerWebhook", () => {
-    it("registers a webhook and generates a signing secret", () => {
-      const wh = webhookStore.registerWebhook(
+    it("registers a webhook and generates a signing secret", async () => {
+      const wh = await webhookStore.registerWebhook(
         "biz_1",
         "https://example.com/hook",
         ["submission.created", "submission.approved"]
@@ -40,9 +41,9 @@ describe("Webhook Delivery System", () => {
       expect(wh.createdAt).toBeTruthy();
     });
 
-    it("generates unique IDs and secrets for each webhook", () => {
-      const wh1 = webhookStore.registerWebhook("biz_1", "https://a.com/hook", ["*"]);
-      const wh2 = webhookStore.registerWebhook("biz_1", "https://b.com/hook", ["*"]);
+    it("generates unique IDs and secrets for each webhook", async () => {
+      const wh1 = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", ["*"]);
+      const wh2 = await webhookStore.registerWebhook("biz_1", "https://b.com/hook", ["*"]);
 
       expect(wh1.id).not.toBe(wh2.id);
       expect(wh1.secret).not.toBe(wh2.secret);
@@ -54,7 +55,7 @@ describe("Webhook Delivery System", () => {
   // ─────────────────────────────────────────────────────────────────────────
 
   describe("signPayload / verifySignature", () => {
-    it("generates a sha256-prefixed HMAC signature", () => {
+    it("generates a sha256-prefixed HMAC signature", async () => {
       const payload = JSON.stringify({ event: "test", data: { id: "123" } });
       const secret = "whsec_testsecret123";
       const sig = signPayload(payload, secret);
@@ -62,7 +63,7 @@ describe("Webhook Delivery System", () => {
       expect(sig).toMatch(/^sha256=[0-9a-f]{64}$/);
     });
 
-    it("verifies a valid signature", () => {
+    it("verifies a valid signature", async () => {
       const payload = JSON.stringify({ event: "test", data: { id: "123" } });
       const secret = "whsec_testsecret123";
       const sig = signPayload(payload, secret);
@@ -70,21 +71,21 @@ describe("Webhook Delivery System", () => {
       expect(verifySignature(payload, secret, sig)).toBe(true);
     });
 
-    it("rejects an invalid signature", () => {
+    it("rejects an invalid signature", async () => {
       const payload = JSON.stringify({ event: "test", data: { id: "123" } });
       const secret = "whsec_testsecret123";
 
       expect(verifySignature(payload, secret, "sha256=invalid")).toBe(false);
     });
 
-    it("rejects a signature from a different payload", () => {
+    it("rejects a signature from a different payload", async () => {
       const secret = "whsec_testsecret123";
       const sig = signPayload("payload_a", secret);
 
       expect(verifySignature("payload_b", secret, sig)).toBe(false);
     });
 
-    it("rejects a signature from a different secret", () => {
+    it("rejects a signature from a different secret", async () => {
       const payload = "same payload";
       const sig = signPayload(payload, "secret_a");
 
@@ -97,16 +98,16 @@ describe("Webhook Delivery System", () => {
   // ─────────────────────────────────────────────────────────────────────────
 
   describe("deliverEvent", () => {
-    it("creates deliveries for webhooks subscribing to the event type", () => {
-      webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+    it("creates deliveries for webhooks subscribing to the event type", async () => {
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
-      webhookStore.registerWebhook("biz_1", "https://b.com/hook", [
+      await webhookStore.registerWebhook("biz_1", "https://b.com/hook", [
         "submission.created",
         "submission.approved",
       ]);
 
-      const ids = webhookStore.deliverEvent(
+      const ids = await webhookStore.deliverEvent(
         "submission.created",
         { submissionId: "s_1" },
         "biz_1"
@@ -116,10 +117,10 @@ describe("Webhook Delivery System", () => {
       ids.forEach((id) => expect(id).toMatch(/^dlv_/));
     });
 
-    it("creates deliveries for wildcard subscribers", () => {
-      webhookStore.registerWebhook("biz_1", "https://a.com/hook", ["*"]);
+    it("creates deliveries for wildcard subscribers", async () => {
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", ["*"]);
 
-      const ids = webhookStore.deliverEvent(
+      const ids = await webhookStore.deliverEvent(
         "campaign.launched",
         { campaignId: "c_1" },
         "biz_1"
@@ -128,12 +129,12 @@ describe("Webhook Delivery System", () => {
       expect(ids).toHaveLength(1);
     });
 
-    it("skips webhooks that do not subscribe to the event type", () => {
-      webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+    it("skips webhooks that do not subscribe to the event type", async () => {
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "perk.awarded",
       ]);
 
-      const ids = webhookStore.deliverEvent(
+      const ids = await webhookStore.deliverEvent(
         "submission.created",
         { submissionId: "s_1" },
         "biz_1"
@@ -142,12 +143,12 @@ describe("Webhook Delivery System", () => {
       expect(ids).toHaveLength(0);
     });
 
-    it("skips webhooks belonging to a different business", () => {
-      webhookStore.registerWebhook("biz_2", "https://other.com/hook", [
+    it("skips webhooks belonging to a different business", async () => {
+      await webhookStore.registerWebhook("biz_2", "https://other.com/hook", [
         "submission.created",
       ]);
 
-      const ids = webhookStore.deliverEvent(
+      const ids = await webhookStore.deliverEvent(
         "submission.created",
         { submissionId: "s_1" },
         "biz_1"
@@ -156,13 +157,13 @@ describe("Webhook Delivery System", () => {
       expect(ids).toHaveLength(0);
     });
 
-    it("skips inactive webhooks", () => {
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+    it("skips inactive webhooks", async () => {
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
-      webhookStore.removeWebhook(wh.id);
+      await webhookStore.removeWebhook(wh.id);
 
-      const ids = webhookStore.deliverEvent(
+      const ids = await webhookStore.deliverEvent(
         "submission.created",
         { submissionId: "s_1" },
         "biz_1"
@@ -171,13 +172,22 @@ describe("Webhook Delivery System", () => {
       expect(ids).toHaveLength(0);
     });
 
-    it("delivers to failing webhooks (not yet inactive)", () => {
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+    it("delivers an event with no business to no webhook", async () => {
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", ["*"]);
+      await webhookStore.registerWebhook("biz_2", "https://b.com/hook", ["submission.created"]);
+
+      const ids = await webhookStore.deliverEvent("submission.created", { submissionId: "s_1" });
+
+      expect(ids).toHaveLength(0);
+    });
+
+    it("delivers to failing webhooks (not yet inactive)", async () => {
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
-      webhookStore.updateWebhook(wh.id, { status: "failing" });
+      await webhookStore.updateWebhook(wh.id, { status: "failing" });
 
-      const ids = webhookStore.deliverEvent(
+      const ids = await webhookStore.deliverEvent(
         "submission.created",
         { submissionId: "s_1" },
         "biz_1"
@@ -201,10 +211,10 @@ describe("Webhook Delivery System", () => {
       });
       vi.stubGlobal("fetch", mockFetch);
 
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
-      const [deliveryId] = webhookStore.deliverEvent(
+      const [deliveryId] = await webhookStore.deliverEvent(
         "submission.created",
         { submissionId: "s_1" },
         "biz_1"
@@ -246,10 +256,10 @@ describe("Webhook Delivery System", () => {
         })
       );
 
-      webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
-      const [deliveryId] = webhookStore.deliverEvent(
+      const [deliveryId] = await webhookStore.deliverEvent(
         "submission.created",
         { submissionId: "s_1" },
         "biz_1"
@@ -273,10 +283,10 @@ describe("Webhook Delivery System", () => {
         vi.fn().mockRejectedValue(new Error("ECONNREFUSED"))
       );
 
-      webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
-      const [deliveryId] = webhookStore.deliverEvent(
+      const [deliveryId] = await webhookStore.deliverEvent(
         "submission.created",
         { submissionId: "s_1" },
         "biz_1"
@@ -315,10 +325,10 @@ describe("Webhook Delivery System", () => {
         })
       );
 
-      webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
-      const [deliveryId] = webhookStore.deliverEvent(
+      const [deliveryId] = await webhookStore.deliverEvent(
         "submission.created",
         {},
         "biz_1"
@@ -335,7 +345,7 @@ describe("Webhook Delivery System", () => {
 
       // Second attempt — delay should be ~5 minutes
       // Set nextRetry to past so retryFailedDeliveries can pick it up
-      const delivery = webhookStore.getDelivery(deliveryId)!;
+      const delivery = (await webhookStore.getDelivery(deliveryId))!;
       expect(delivery.attempts).toBe(1);
 
       const result2 = await webhookStore.attemptDelivery(deliveryId);
@@ -359,10 +369,10 @@ describe("Webhook Delivery System", () => {
         vi.fn().mockRejectedValue(new Error("timeout"))
       );
 
-      webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
-      const [deliveryId] = webhookStore.deliverEvent(
+      const [deliveryId] = await webhookStore.deliverEvent(
         "submission.created",
         {},
         "biz_1"
@@ -387,10 +397,10 @@ describe("Webhook Delivery System", () => {
       const mockFetch = vi.fn().mockRejectedValue(new Error("timeout"));
       vi.stubGlobal("fetch", mockFetch);
 
-      webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
-      const [deliveryId] = webhookStore.deliverEvent(
+      const [deliveryId] = await webhookStore.deliverEvent(
         "submission.created",
         {},
         "biz_1"
@@ -401,11 +411,37 @@ describe("Webhook Delivery System", () => {
         await webhookStore.attemptDelivery(deliveryId);
       }
 
-      // 7th attempt — delivery is dead, but attemptDelivery still runs
-      // The delivery should still be "dead"
+      // A 7th automatic attempt sends nothing: the delivery stays dead.
       const result = await webhookStore.attemptDelivery(deliveryId);
-      // It should mark as dead again since we exceeded max
-      expect(result!.status).toBe("dead");
+      expect(result).toMatchObject({ status: "dead", attempts: 6 });
+      expect(mockFetch).toHaveBeenCalledTimes(6);
+
+      vi.unstubAllGlobals();
+    });
+
+    it("a person's retry sends a dead delivery once more", async () => {
+      const mockFetch = vi.fn().mockRejectedValue(new Error("timeout"));
+      vi.stubGlobal("fetch", mockFetch);
+
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", ["submission.created"]);
+      const [deliveryId] = await webhookStore.deliverEvent("submission.created", {}, "biz_1");
+      for (let i = 0; i < 6; i++) {
+        await webhookStore.attemptDelivery(deliveryId);
+      }
+
+      // Still failing: dead again, with the attempt counted.
+      expect(await webhookStore.attemptDelivery(deliveryId, { manual: true })).toMatchObject({
+        status: "dead",
+        attempts: 7,
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(7);
+
+      // Answering now: delivered.
+      mockFetch.mockResolvedValue({ ok: true, status: 200, statusText: "OK", text: () => Promise.resolve("ok") });
+      expect(await webhookStore.attemptDelivery(deliveryId, { manual: true })).toMatchObject({
+        status: "delivered",
+        attempts: 8,
+      });
 
       vi.unstubAllGlobals();
     });
@@ -422,13 +458,13 @@ describe("Webhook Delivery System", () => {
         vi.fn().mockRejectedValue(new Error("fail"))
       );
 
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
 
       // Create and fail 3 deliveries (one attempt each)
       for (let i = 0; i < 3; i++) {
-        const [deliveryId] = webhookStore.deliverEvent(
+        const [deliveryId] = await webhookStore.deliverEvent(
           "submission.created",
           { i },
           "biz_1"
@@ -436,7 +472,7 @@ describe("Webhook Delivery System", () => {
         await webhookStore.attemptDelivery(deliveryId);
       }
 
-      const updated = webhookStore.getWebhook(wh.id);
+      const updated = await webhookStore.getWebhook(wh.id);
       expect(updated!.status).toBe("failing");
       expect(updated!.failureCount).toBe(3);
 
@@ -449,12 +485,12 @@ describe("Webhook Delivery System", () => {
         vi.fn().mockRejectedValue(new Error("fail"))
       );
 
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
 
       for (let i = 0; i < 10; i++) {
-        const [deliveryId] = webhookStore.deliverEvent(
+        const [deliveryId] = await webhookStore.deliverEvent(
           "submission.created",
           { i },
           "biz_1"
@@ -462,7 +498,7 @@ describe("Webhook Delivery System", () => {
         await webhookStore.attemptDelivery(deliveryId);
       }
 
-      const updated = webhookStore.getWebhook(wh.id);
+      const updated = await webhookStore.getWebhook(wh.id);
       expect(updated!.status).toBe("inactive");
       expect(updated!.failureCount).toBe(10);
 
@@ -483,30 +519,30 @@ describe("Webhook Delivery System", () => {
         });
       vi.stubGlobal("fetch", mockFetch);
 
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
 
       // Two failures
       for (let i = 0; i < 2; i++) {
-        const [deliveryId] = webhookStore.deliverEvent(
+        const [deliveryId] = await webhookStore.deliverEvent(
           "submission.created",
           { i },
           "biz_1"
         );
         await webhookStore.attemptDelivery(deliveryId);
       }
-      expect(webhookStore.getWebhook(wh.id)!.failureCount).toBe(2);
+      expect((await webhookStore.getWebhook(wh.id))!.failureCount).toBe(2);
 
       // One success
-      const [deliveryId] = webhookStore.deliverEvent(
+      const [deliveryId] = await webhookStore.deliverEvent(
         "submission.created",
         { final: true },
         "biz_1"
       );
       await webhookStore.attemptDelivery(deliveryId);
 
-      const updated = webhookStore.getWebhook(wh.id);
+      const updated = await webhookStore.getWebhook(wh.id);
       expect(updated!.failureCount).toBe(0);
       expect(updated!.status).toBe("active");
 
@@ -528,30 +564,30 @@ describe("Webhook Delivery System", () => {
         });
       vi.stubGlobal("fetch", mockFetch);
 
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
 
       // 3 failures → failing status
       for (let i = 0; i < 3; i++) {
-        const [deliveryId] = webhookStore.deliverEvent(
+        const [deliveryId] = await webhookStore.deliverEvent(
           "submission.created",
           { i },
           "biz_1"
         );
         await webhookStore.attemptDelivery(deliveryId);
       }
-      expect(webhookStore.getWebhook(wh.id)!.status).toBe("failing");
+      expect((await webhookStore.getWebhook(wh.id))!.status).toBe("failing");
 
       // 1 success → back to active
-      const [deliveryId] = webhookStore.deliverEvent(
+      const [deliveryId] = await webhookStore.deliverEvent(
         "submission.created",
         {},
         "biz_1"
       );
       await webhookStore.attemptDelivery(deliveryId);
 
-      const updated = webhookStore.getWebhook(wh.id);
+      const updated = await webhookStore.getWebhook(wh.id);
       expect(updated!.status).toBe("active");
       expect(updated!.failureCount).toBe(0);
 
@@ -564,38 +600,38 @@ describe("Webhook Delivery System", () => {
   // ─────────────────────────────────────────────────────────────────────────
 
   describe("CRUD operations", () => {
-    it("lists webhooks for a business", () => {
-      webhookStore.registerWebhook("biz_1", "https://a.com/hook", ["*"]);
-      webhookStore.registerWebhook("biz_1", "https://b.com/hook", ["*"]);
-      webhookStore.registerWebhook("biz_2", "https://c.com/hook", ["*"]);
+    it("lists webhooks for a business", async () => {
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", ["*"]);
+      await webhookStore.registerWebhook("biz_1", "https://b.com/hook", ["*"]);
+      await webhookStore.registerWebhook("biz_2", "https://c.com/hook", ["*"]);
 
-      const biz1Hooks = webhookStore.getWebhooks("biz_1");
+      const biz1Hooks = await webhookStore.getWebhooks("biz_1");
       expect(biz1Hooks).toHaveLength(2);
 
-      const biz2Hooks = webhookStore.getWebhooks("biz_2");
+      const biz2Hooks = await webhookStore.getWebhooks("biz_2");
       expect(biz2Hooks).toHaveLength(1);
     });
 
-    it("removes (deactivates) a webhook", () => {
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+    it("removes (deactivates) a webhook", async () => {
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "*",
       ]);
-      expect(webhookStore.removeWebhook(wh.id)).toBe(true);
+      expect(await webhookStore.removeWebhook(wh.id)).toBe(true);
 
-      const updated = webhookStore.getWebhook(wh.id);
+      const updated = await webhookStore.getWebhook(wh.id);
       expect(updated!.status).toBe("inactive");
     });
 
-    it("returns false when removing non-existent webhook", () => {
-      expect(webhookStore.removeWebhook("whk_nonexistent")).toBe(false);
+    it("returns false when removing non-existent webhook", async () => {
+      expect(await webhookStore.removeWebhook("whk_nonexistent")).toBe(false);
     });
 
-    it("updates webhook URL and events", () => {
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+    it("updates webhook URL and events", async () => {
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
 
-      const updated = webhookStore.updateWebhook(wh.id, {
+      const updated = await webhookStore.updateWebhook(wh.id, {
         url: "https://new.com/hook",
         events: ["campaign.created", "campaign.ended"],
       });
@@ -605,21 +641,21 @@ describe("Webhook Delivery System", () => {
       expect(updated!.events).toEqual(["campaign.created", "campaign.ended"]);
     });
 
-    it("resets failure count when manually reactivating", () => {
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+    it("resets failure count when manually reactivating", async () => {
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "*",
       ]);
       // Simulate failures by updating status
-      webhookStore.updateWebhook(wh.id, { status: "failing" });
+      await webhookStore.updateWebhook(wh.id, { status: "failing" });
 
-      webhookStore.updateWebhook(wh.id, { status: "active" });
-      const updated = webhookStore.getWebhook(wh.id);
+      await webhookStore.updateWebhook(wh.id, { status: "active" });
+      const updated = await webhookStore.getWebhook(wh.id);
       expect(updated!.status).toBe("active");
       expect(updated!.failureCount).toBe(0);
     });
 
-    it("returns null when updating non-existent webhook", () => {
-      const result = webhookStore.updateWebhook("whk_nonexistent", {
+    it("returns null when updating non-existent webhook", async () => {
+      const result = await webhookStore.updateWebhook("whk_nonexistent", {
         url: "https://x.com",
       });
       expect(result).toBeNull();
@@ -631,16 +667,16 @@ describe("Webhook Delivery System", () => {
   // ─────────────────────────────────────────────────────────────────────────
 
   describe("delivery queries", () => {
-    it("lists deliveries for a webhook", () => {
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+    it("lists deliveries for a webhook", async () => {
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
 
-      webhookStore.deliverEvent("submission.created", { n: 1 }, "biz_1");
-      webhookStore.deliverEvent("submission.created", { n: 2 }, "biz_1");
-      webhookStore.deliverEvent("submission.created", { n: 3 }, "biz_1");
+      await webhookStore.deliverEvent("submission.created", { n: 1 }, "biz_1");
+      await webhookStore.deliverEvent("submission.created", { n: 2 }, "biz_1");
+      await webhookStore.deliverEvent("submission.created", { n: 3 }, "biz_1");
 
-      const deliveries = webhookStore.getDeliveries(wh.id);
+      const deliveries = await webhookStore.getDeliveries(wh.id);
       expect(deliveries).toHaveLength(3);
       // All three deliveries should be present
       const payloads = deliveries.map((d) => d.payload);
@@ -660,80 +696,111 @@ describe("Webhook Delivery System", () => {
         })
       );
 
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
 
-      const [id1] = webhookStore.deliverEvent(
+      const [id1] = await webhookStore.deliverEvent(
         "submission.created",
         { n: 1 },
         "biz_1"
       );
-      webhookStore.deliverEvent("submission.created", { n: 2 }, "biz_1");
+      await webhookStore.deliverEvent("submission.created", { n: 2 }, "biz_1");
 
       // Deliver one
       await webhookStore.attemptDelivery(id1);
 
-      const delivered = webhookStore.getDeliveries(wh.id, {
+      const delivered = await webhookStore.getDeliveries(wh.id, {
         status: "delivered",
       });
       expect(delivered).toHaveLength(1);
 
-      const pending = webhookStore.getDeliveries(wh.id, { status: "pending" });
+      const pending = await webhookStore.getDeliveries(wh.id, { status: "pending" });
       expect(pending).toHaveLength(1);
 
       vi.unstubAllGlobals();
     });
 
-    it("respects limit parameter", () => {
-      const wh = webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+    it("respects limit parameter", async () => {
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
 
       for (let i = 0; i < 10; i++) {
-        webhookStore.deliverEvent("submission.created", { n: i }, "biz_1");
+        await webhookStore.deliverEvent("submission.created", { n: i }, "biz_1");
       }
 
-      const limited = webhookStore.getDeliveries(wh.id, { limit: 3 });
+      const limited = await webhookStore.getDeliveries(wh.id, { limit: 3 });
       expect(limited).toHaveLength(3);
     });
   });
 
   // ─────────────────────────────────────────────────────────────────────────
-  // Event publisher integration
+  // publishEvent: the live stream, and the business's webhooks
   // ─────────────────────────────────────────────────────────────────────────
 
-  describe("event publisher integration", () => {
-    it("creates deliveries when events are published", () => {
-      // Init subscription
-      const unsub = webhookStore.initEventSubscription();
+  describe("publishEvent", () => {
+    const answered = () =>
+      vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK", text: () => Promise.resolve("ok") });
 
-      webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
-        "campaign.created",
-      ]);
-
-      // Mock fetch to avoid actual HTTP calls
-      vi.stubGlobal(
-        "fetch",
-        vi.fn().mockResolvedValue({
-          ok: true,
-          status: 200,
-          statusText: "OK",
-          text: () => Promise.resolve("ok"),
-        })
-      );
-
-      // Publish through the event publisher
-      eventPublisher.publish("campaign.created", { campaignId: "c_1" }, "biz_1");
-
-      // Check that a delivery was created
-      const wh = webhookStore.getWebhooks("biz_1")[0];
-      const deliveries = webhookStore.getDeliveries(wh.id);
-      expect(deliveries.length).toBeGreaterThanOrEqual(1);
-      expect(deliveries[0].eventType).toBe("campaign.created");
-
-      unsub();
+    afterEach(() => {
       vi.unstubAllGlobals();
+    });
+
+    it("sends a published event to the business's webhooks", async () => {
+      const fetchMock = answered();
+      vi.stubGlobal("fetch", fetchMock);
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", ["campaign.created"]);
+
+      publishEvent("campaign.created", { campaignId: "c_1" }, "biz_1");
+      await _webhookWorkSettled();
+
+      const deliveries = await webhookStore.getDeliveries(wh.id);
+      expect(deliveries).toHaveLength(1);
+      expect(deliveries[0]).toMatchObject({ eventType: "campaign.created", status: "delivered", attempts: 1 });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][0]).toBe("https://a.com/hook");
+    });
+
+    it("still feeds the live event stream", async () => {
+      vi.stubGlobal("fetch", answered());
+      const heard: unknown[] = [];
+      const unsubscribe = eventPublisher.subscribe((event) => heard.push(event));
+
+      publishEvent("campaign.created", { campaignId: "c_1" }, "biz_1");
+      await _webhookWorkSettled();
+      unsubscribe();
+
+      expect(heard).toEqual([{ type: "campaign.created", data: { campaignId: "c_1" }, businessId: "biz_1" }]);
+    });
+
+    it("sends an event with no business to no webhook, and still to the live stream", async () => {
+      const fetchMock = answered();
+      vi.stubGlobal("fetch", fetchMock);
+      const one = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", ["*"]);
+      const two = await webhookStore.registerWebhook("biz_2", "https://b.com/hook", ["*"]);
+      const heard: unknown[] = [];
+      const unsubscribe = eventPublisher.subscribe((event) => heard.push(event));
+
+      publishEvent("user.created", { userId: "usr_1" });
+      await _webhookWorkSettled();
+      unsubscribe();
+
+      expect(heard).toHaveLength(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(await webhookStore.getDeliveries(one.id)).toHaveLength(0);
+      expect(await webhookStore.getDeliveries(two.id)).toHaveLength(0);
+    });
+
+    it("a receiver that fails never makes publishing throw", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("ECONNREFUSED")));
+      const wh = await webhookStore.registerWebhook("biz_1", "https://a.com/hook", ["*"]);
+
+      expect(() => publishEvent("campaign.created", { campaignId: "c_1" }, "biz_1")).not.toThrow();
+      await _webhookWorkSettled();
+
+      const [delivery] = await webhookStore.getDeliveries(wh.id);
+      expect(delivery).toMatchObject({ status: "failed", attempts: 1, error: "ECONNREFUSED" });
     });
   });
 
@@ -754,10 +821,10 @@ describe("Webhook Delivery System", () => {
         });
       vi.stubGlobal("fetch", mockFetch);
 
-      webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
+      await webhookStore.registerWebhook("biz_1", "https://a.com/hook", [
         "submission.created",
       ]);
-      const [deliveryId] = webhookStore.deliverEvent(
+      const [deliveryId] = await webhookStore.deliverEvent(
         "submission.created",
         {},
         "biz_1"
@@ -765,7 +832,7 @@ describe("Webhook Delivery System", () => {
 
       // First attempt fails
       await webhookStore.attemptDelivery(deliveryId);
-      const delivery = webhookStore.getDelivery(deliveryId)!;
+      const delivery = (await webhookStore.getDelivery(deliveryId))!;
       expect(delivery.status).toBe("failed");
 
       // Manually set nextRetry to past to simulate waiting
@@ -786,7 +853,7 @@ describe("Webhook Delivery System", () => {
   // ─────────────────────────────────────────────────────────────────────────
 
   describe("known event types", () => {
-    it("exports all known event types", () => {
+    it("exports all known event types", async () => {
       expect(KNOWN_EVENT_TYPES).toContain("submission.created");
       expect(KNOWN_EVENT_TYPES).toContain("campaign.created");
       expect(KNOWN_EVENT_TYPES).toContain("perk.awarded");

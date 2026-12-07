@@ -25,6 +25,7 @@
  */
 
 import { db, InMemoryConnection } from "./db/connection";
+import { jsonbObject } from "./db/jsonb";
 
 const usingDb = !(db instanceof InMemoryConnection);
 
@@ -137,8 +138,10 @@ async function persistAuditEntry(entry: AuditEntry & { timestamp: string }): Pro
   // cannot be reached) rejects here, and audit() logs it: the operation being
   // audited is not affected, and the console line above still has the entry.
   await db.query(
+    // meta goes in as JSON text cast to jsonb, or it is stored as a JSON
+    // string (see src/lib/db/jsonb.ts).
     `INSERT INTO audit_log (action, actor, business_id, resource_id, ok, ip, meta, occurred_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb, $8)`,
     [
       entry.action,
       entry.actor,
@@ -146,30 +149,10 @@ async function persistAuditEntry(entry: AuditEntry & { timestamp: string }): Pro
       entry.resourceId ?? null,
       entry.ok,
       entry.ip ?? null,
-      // The object itself: meta is jsonb, and postgres.js serializes a jsonb
-      // parameter, so a JSON string here was saved as one string, not an object.
-      entry.meta ?? {},
+      JSON.stringify(entry.meta ?? {}),
       entry.timestamp,
     ]
   );
-}
-
-/**
- * An entry's meta as an object. Rows saved before 2026-12 hold it as one JSON
- * string (see persistAuditEntry), which is parsed here.
- */
-function metaObject(meta: unknown): Record<string, unknown> | undefined {
-  let value = meta;
-  if (typeof value === "string") {
-    try {
-      value = JSON.parse(value);
-    } catch {
-      return undefined;
-    }
-  }
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
 }
 
 /** Test helper. */
@@ -266,7 +249,8 @@ export async function queryAuditLog(q: AuditQuery): Promise<AuditQueryResult> {
           resourceId: r.resource_id,
           ok: r.ok,
           ip: r.ip ?? undefined,
-          meta: metaObject(r.meta),
+          // An object, also from a row written as a JSON string before the fix.
+          meta: jsonbObject(r.meta) ?? undefined,
           timestamp: new Date(r.occurred_at).toISOString(),
         })),
         total,

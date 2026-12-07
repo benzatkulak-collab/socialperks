@@ -15,6 +15,7 @@ import {
   paginate,
   tryGetStore,
 } from "./shared";
+import { jsonbArray } from "../jsonb";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -89,6 +90,15 @@ export interface BusinessFilter {
 
 // ─── Repository ─────────────────────────────────────────────────────────────
 
+/**
+ * A businesses row as the code uses it. social_links is written as JSON text
+ * cast to jsonb (see src/lib/db/jsonb.ts); a row written before that holds it
+ * as a JSON string, and reads as the array all the same.
+ */
+function fromDb(row: BusinessRow): BusinessRow {
+  return { ...row, social_links: jsonbArray(row.social_links) ?? [] };
+}
+
 export class BusinessRepository
   implements Repository<BusinessRow, CreateBusinessInput, UpdateBusinessInput>
 {
@@ -106,7 +116,7 @@ export class BusinessRepository
       `SELECT * FROM businesses WHERE id = $1 AND deleted_at IS NULL`,
       [id],
     );
-    return result.rows[0] ?? null;
+    return result.rows[0] ? fromDb(result.rows[0]) : null;
   }
 
   async findByEmail(email: string): Promise<BusinessRow | null> {
@@ -123,7 +133,7 @@ export class BusinessRepository
       `SELECT * FROM businesses WHERE email = $1 AND deleted_at IS NULL LIMIT 1`,
       [email],
     );
-    return result.rows[0] ?? null;
+    return result.rows[0] ? fromDb(result.rows[0]) : null;
   }
 
   async findMany(
@@ -216,7 +226,7 @@ export class BusinessRepository
     );
 
     return {
-      data: dataResult.rows,
+      data: dataResult.rows.map(fromDb),
       total,
       page,
       perPage,
@@ -257,7 +267,7 @@ export class BusinessRepository
     }
 
     const result = await db.query<BusinessRow>(
-      `INSERT INTO businesses (id, name, type, email, pin, avatar, industry, size, location, website, social_links, plan, description, avg_rating, campaign_count, verified, stripe_customer_id, stripe_subscription_id, created_at, updated_at, deleted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING *`,
+      `INSERT INTO businesses (id, name, type, email, pin, avatar, industry, size, location, website, social_links, plan, description, avg_rating, campaign_count, verified, stripe_customer_id, stripe_subscription_id, created_at, updated_at, deleted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::jsonb, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING *`,
       [
         id,
         input.name,
@@ -282,7 +292,7 @@ export class BusinessRepository
         null,
       ],
     );
-    return result.rows[0];
+    return fromDb(result.rows[0]);
   }
 
   async update(
@@ -338,7 +348,7 @@ export class BusinessRepository
       params.push(input.website);
     }
     if (input.social_links !== undefined) {
-      sets.push(`social_links = $${idx++}`);
+      sets.push(`social_links = $${idx++}::text::jsonb`);
       params.push(JSON.stringify(input.social_links));
     }
     if (input.plan !== undefined) {
@@ -380,7 +390,7 @@ export class BusinessRepository
       `UPDATE businesses SET ${sets.join(", ")} WHERE id = $${idx} AND deleted_at IS NULL RETURNING *`,
       params,
     );
-    return result.rows[0] ?? null;
+    return result.rows[0] ? fromDb(result.rows[0]) : null;
   }
 
   async delete(id: string): Promise<boolean> {

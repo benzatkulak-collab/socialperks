@@ -31,7 +31,7 @@ import {
 import { createSeedData } from "@social-perks/shared/seed";
 import { emailProvider, assertSent, passwordResetEmail, welcomeEmail } from "@/lib/email";
 import { captureError } from "@/lib/monitoring";
-import { eventPublisher } from "@/lib/realtime/publisher";
+import { publishEvent } from "@/lib/webhooks/publish";
 import { trackReferralSignup, hydrateReferrals, persistReferral } from "@/lib/referrals";
 import { findByCode, recordConversion } from "@/lib/referrals/codes";
 import {
@@ -428,7 +428,7 @@ export const POST = withTiming(async (req: NextRequest) => {
         captureError(e, { source: "auth.signup.welcome_email", userId });
       }
 
-      eventPublisher.publish("user.created", { userId, email: sanitizedEmail, role: userRole });
+      publishEvent("user.created", { userId, email: sanitizedEmail, role: userRole });
 
       // Track referral signup if a referral code was provided
       if (body.referralCode && typeof body.referralCode === "string") {

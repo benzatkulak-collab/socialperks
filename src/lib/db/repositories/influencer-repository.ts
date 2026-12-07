@@ -16,6 +16,7 @@ import {
   toPgArray,
   tryGetStore,
 } from "./shared";
+import { jsonbArray, jsonbObject } from "../jsonb";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -84,6 +85,20 @@ export interface InfluencerFilter {
 
 // ─── Repository ─────────────────────────────────────────────────────────────
 
+/**
+ * An influencers row as the code uses it. rate_card and portfolio are written
+ * as JSON text cast to jsonb (see src/lib/db/jsonb.ts); a row written before
+ * that holds them as JSON strings, and reads as the object and the array all
+ * the same.
+ */
+function fromDb(row: InfluencerRow): InfluencerRow {
+  return {
+    ...row,
+    rate_card: jsonbObject(row.rate_card) ?? {},
+    portfolio: jsonbArray(row.portfolio) ?? [],
+  };
+}
+
 export class InfluencerRepository
   implements
     Repository<InfluencerRow, CreateInfluencerInput, UpdateInfluencerInput>
@@ -102,7 +117,7 @@ export class InfluencerRepository
       `SELECT * FROM influencers WHERE id = $1 AND deleted_at IS NULL`,
       [id],
     );
-    return result.rows[0] ?? null;
+    return result.rows[0] ? fromDb(result.rows[0]) : null;
   }
 
   async findByUserId(userId: string): Promise<InfluencerRow | null> {
@@ -119,7 +134,7 @@ export class InfluencerRepository
       `SELECT * FROM influencers WHERE user_id = $1 AND deleted_at IS NULL LIMIT 1`,
       [userId],
     );
-    return result.rows[0] ?? null;
+    return result.rows[0] ? fromDb(result.rows[0]) : null;
   }
 
   async findMany(
@@ -233,7 +248,7 @@ export class InfluencerRepository
     );
 
     return {
-      data: dataResult.rows,
+      data: dataResult.rows.map(fromDb),
       total,
       page,
       perPage,
@@ -272,7 +287,7 @@ export class InfluencerRepository
     }
 
     const result = await db.query<InfluencerRow>(
-      `INSERT INTO influencers (id, user_id, display_name, bio, follower_count, engagement_rate, niches, location, rate_card, portfolio, verified, tier, avg_response_time_hours, completion_rate, campaigns_completed, stripe_connect_id, created_at, updated_at, deleted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING *`,
+      `INSERT INTO influencers (id, user_id, display_name, bio, follower_count, engagement_rate, niches, location, rate_card, portfolio, verified, tier, avg_response_time_hours, completion_rate, campaigns_completed, stripe_connect_id, created_at, updated_at, deleted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb, $10::text::jsonb, $11, $12, $13, $14, $15, $16, $17, $18, $19) RETURNING *`,
       [
         id,
         input.user_id,
@@ -295,7 +310,7 @@ export class InfluencerRepository
         null,
       ],
     );
-    return result.rows[0];
+    return fromDb(result.rows[0]);
   }
 
   async update(
@@ -339,11 +354,11 @@ export class InfluencerRepository
       params.push(input.location);
     }
     if (input.rate_card !== undefined) {
-      sets.push(`rate_card = $${idx++}`);
+      sets.push(`rate_card = $${idx++}::text::jsonb`);
       params.push(JSON.stringify(input.rate_card));
     }
     if (input.portfolio !== undefined) {
-      sets.push(`portfolio = $${idx++}`);
+      sets.push(`portfolio = $${idx++}::text::jsonb`);
       params.push(JSON.stringify(input.portfolio));
     }
     if (input.verified !== undefined) {
@@ -381,7 +396,7 @@ export class InfluencerRepository
       `UPDATE influencers SET ${sets.join(", ")} WHERE id = $${idx} AND deleted_at IS NULL RETURNING *`,
       params,
     );
-    return result.rows[0] ?? null;
+    return result.rows[0] ? fromDb(result.rows[0]) : null;
   }
 
   async delete(id: string): Promise<boolean> {

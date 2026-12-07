@@ -3,6 +3,11 @@
  * POST   /api/v1/webhooks — Register a new webhook endpoint
  * PUT    /api/v1/webhooks — Update an existing webhook
  * DELETE /api/v1/webhooks — Remove (deactivate) a webhook
+ *
+ * Webhooks are kept in the database, so every instance lists, changes and
+ * sends to the same ones. When the database fails or does not answer, each
+ * method answers 503 with Retry-After: never an empty list, and never "not
+ * found" for a webhook that could not be read.
  */
 
 import type { NextRequest } from "next/server";
@@ -14,6 +19,7 @@ import {
   parseBody,
   getQuery,
   withTiming,
+  serviceUnavailable,
   type AuthUser,
 } from "../_shared";
 import { NextResponse } from "next/server";
@@ -25,6 +31,25 @@ import { validateId, validateString } from "@/lib/security/validate";
 import { isSafeUrl } from "@/lib/security/url";
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+const UNREADABLE = "Webhooks cannot be read right now. Retry shortly.";
+const UNSAVED = "The webhook could not be saved. Retry shortly.";
+
+/** The store's answer; `failed` if the database failed or did not answer. */
+async function fromStore<T>(work: () => Promise<T>): Promise<{ failed: false; value: T } | { failed: true }> {
+  try {
+    return { failed: false, value: await work() };
+  } catch {
+    return { failed: true };
+  }
+}
+
+/** The caller's own webhook; null if there is none; `failed` if unreadable. */
+async function ownWebhook(webhookId: string, businessId: string) {
+  const read = await fromStore(() => webhookStore.getWebhook(webhookId));
+  if (read.failed) return read;
+  return { failed: false as const, value: read.value && read.value.businessId === businessId ? read.value : null };
+}
 
 /**
  * SECURITY: Validates that a webhook URL is HTTPS AND not pointing at a
@@ -66,17 +91,22 @@ export const GET = withTiming(async (req: NextRequest) => {
     return err("NO_BUSINESS", "Business account required to manage webhooks", 403);
   }
 
-  const webhooks = webhookStore.getWebhooks(user.businessId);
+  const businessId = user.businessId;
+  const read = await fromStore(async () => {
+    const webhooks = await webhookStore.getWebhooks(businessId);
+    // Attach recent deliveries per webhook
+    return Promise.all(
+      webhooks.map(async (wh) => ({
+        ...wh,
+        // Mask the secret — only show prefix
+        secret: wh.secret.slice(0, 10) + "...",
+        recentDeliveries: await webhookStore.getDeliveries(wh.id, { limit: 5 }),
+      })),
+    );
+  });
+  if (read.failed) return serviceUnavailable(UNREADABLE);
 
-  // Attach recent deliveries per webhook
-  const result = webhooks.map((wh) => ({
-    ...wh,
-    // Mask the secret — only show prefix
-    secret: wh.secret.slice(0, 10) + "...",
-    recentDeliveries: webhookStore.getDeliveries(wh.id, { limit: 5 }),
-  }));
-
-  return ok({ webhooks: result, total: result.length });
+  return ok({ webhooks: read.value, total: read.value.length });
 });
 
 // ─── POST ───────────────────────────────────────────────────────────────────
@@ -113,11 +143,11 @@ export const POST = withTiming(async (req: NextRequest) => {
     );
   }
 
-  const webhook = webhookStore.registerWebhook(
-    user.businessId,
-    urlVal.data,
-    events
-  );
+  const businessId = user.businessId;
+  const saved = await fromStore(() => webhookStore.registerWebhook(businessId, urlVal.data, events));
+  // Not saved, so no secret is shown: one for a webhook that does not exist would be no use.
+  if (saved.failed) return serviceUnavailable("The webhook could not be registered. Retry shortly.");
+  const webhook = saved.value;
 
   return ok(
     {
@@ -158,8 +188,9 @@ export const PUT = withTiming(async (req: NextRequest) => {
   if (!idVal.success) return err("INVALID_WEBHOOK_ID", idVal.error, 400);
 
   // Verify ownership
-  const existing = webhookStore.getWebhook(idVal.data);
-  if (!existing || existing.businessId !== user.businessId) {
+  const existing = await ownWebhook(idVal.data, user.businessId);
+  if (existing.failed) return serviceUnavailable(UNREADABLE);
+  if (!existing.value) {
     return err("NOT_FOUND", "Webhook not found", 404);
   }
 
@@ -190,7 +221,9 @@ export const PUT = withTiming(async (req: NextRequest) => {
     updates.status = body.status as "active" | "inactive" | "failing";
   }
 
-  const updated = webhookStore.updateWebhook(idVal.data, updates);
+  const saved = await fromStore(() => webhookStore.updateWebhook(idVal.data, updates));
+  if (saved.failed) return serviceUnavailable(UNSAVED);
+  const updated = saved.value;
   if (!updated) {
     return err("UPDATE_FAILED", "Failed to update webhook", 500);
   }
@@ -221,12 +254,14 @@ export const DELETE = withTiming(async (req: NextRequest) => {
   if (!idVal.success) return err("INVALID_WEBHOOK_ID", idVal.error, 400);
 
   // Verify ownership
-  const existing = webhookStore.getWebhook(idVal.data);
-  if (!existing || existing.businessId !== user.businessId) {
+  const existing = await ownWebhook(idVal.data, user.businessId);
+  if (existing.failed) return serviceUnavailable(UNREADABLE);
+  if (!existing.value) {
     return err("NOT_FOUND", "Webhook not found", 404);
   }
 
-  webhookStore.removeWebhook(idVal.data);
+  const removed = await fromStore(() => webhookStore.removeWebhook(idVal.data));
+  if (removed.failed) return serviceUnavailable("The webhook could not be removed. Retry shortly.");
 
   return ok({ message: "Webhook deactivated", webhookId: idVal.data });
 });
