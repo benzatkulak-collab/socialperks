@@ -283,6 +283,36 @@ export function getUserByBusinessId(businessId: string): UserRecord | undefined 
   return undefined;
 }
 
+/** Where a business's own emails go: its account's address, and the name it signed up with. */
+export interface BusinessAccount {
+  email: string;
+  name: string;
+}
+
+/**
+ * The account behind a business id, read from auth_users when it is asked
+ * for, so a business that signed up on another instance a moment ago is found.
+ * A business with more than one login is its first account. null: no account
+ * has that business id. A failed read throws; it is never taken for "no
+ * account", so the caller reports it.
+ *
+ * Not businessRepo.findById: the `businesses` table's id is a uuid, which
+ * refuses a business id ("invalid input syntax for type uuid"), and the app
+ * never writes a business there.
+ */
+export async function findBusinessAccount(businessId: string): Promise<BusinessAccount | null> {
+  if (!usingDb) {
+    await ensureUsersSeeded();
+    const user = getUserByBusinessId(businessId);
+    return user ? { email: user.email, name: user.name } : null;
+  }
+  const result = await db.query<BusinessAccount>(
+    `SELECT email, name FROM auth_users WHERE business_id = $1 ORDER BY created_at, id LIMIT 1`,
+    [businessId],
+  );
+  return result.rows[0] ?? null;
+}
+
 /**
  * Find a business user by the trailing chunk of their businessId — used by the
  * /b/[slug] profile page, whose slug encodes `…-{businessId.slice(-6)}`. Suffix

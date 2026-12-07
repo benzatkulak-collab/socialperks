@@ -32,6 +32,7 @@ import {
   ensureBusinessCampaignsLoaded,
 } from "@/lib/campaign-state-machine/persist";
 import { eventPublisher } from "@/lib/realtime/publisher";
+import { captureError } from "@/lib/monitoring";
 
 // ─── GET ────────────────────────────────────────────────────────────────────
 
@@ -413,8 +414,10 @@ async function notifyFirstSubmission(campaignId: string, businessId: string): Pr
   // Look up business contact info. If we have a phone number registered
   // for SMS, use that; otherwise fall back to email via the queue.
   try {
-    const { businessRepo } = await import("@/lib/db/repositories");
-    const business = await businessRepo.findById(businessId);
+    // The business's account in auth_users: not businessRepo, whose uuid id
+    // refuses a business id and which holds no real business.
+    const { findBusinessAccount } = await import("@/lib/auth/user-store");
+    const business = await findBusinessAccount(businessId);
     if (!business) return;
     const campaignName = "your campaign";
     const message = `🎉 Your Social Perks campaign "${campaignName}" just got its first customer post! Check the dashboard: https://${process.env.NEXT_PUBLIC_SITE_URL ?? "socialperks.app"}/dashboard`;
@@ -433,6 +436,7 @@ async function notifyFirstSubmission(campaignId: string, businessId: string): Pr
     }
   } catch (e) {
     // Notification path is non-critical — never let it fail the submission.
-    console.error("[submissions] first-notify lookup failed:", e instanceof Error ? e.message : e);
+    // Reported, so a lookup or send that fails is not silent.
+    captureError(e, { source: "submissions.first_post_email", campaignId, businessId });
   }
 }
