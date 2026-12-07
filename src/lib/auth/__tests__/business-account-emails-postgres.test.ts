@@ -1,7 +1,8 @@
 /**
  * The three emails that go to a business's own address, against a real
  * Postgres: the welcome email when a checkout completes, the abandoned-checkout
- * email when a checkout expires, and the first-customer-post email.
+ * email when a checkout expires, and the first-customer-post email; and the
+ * campaign page's referral code, which reads the same account.
  *
  * Each looked the business up with businessRepo.findById, in the `businesses`
  * table. That table's id is a uuid, and the app never fills it: a real
@@ -68,6 +69,7 @@ type App = {
   campaigns: typeof import("@/lib/campaign-state-machine");
   auth: typeof import("@/lib/auth");
   csrf: typeof import("@/lib/security/csrf");
+  ownerCode: typeof import("@/lib/referrals/owner-code");
 };
 let app: App;
 
@@ -184,6 +186,7 @@ describe.skipIf(!SERVER)("a business's own emails find its account on a real Pos
       campaigns: await import("@/lib/campaign-state-machine"),
       auth: await import("@/lib/auth"),
       csrf: await import("@/lib/security/csrf"),
+      ownerCode: await import("@/lib/referrals/owner-code"),
     };
   });
 
@@ -259,7 +262,7 @@ describe.skipIf(!SERVER)("a business's own emails find its account on a real Pos
     expect(captureError).not.toHaveBeenCalled();
   });
 
-  it("a database that cannot be read is reported, never taken for a business with no account", async () => {
+  it("a database that cannot be read is reported, never taken for a business with no account (emails and the campaign page's code)", async () => {
     await direct.unsafe(`ALTER TABLE auth_users RENAME TO auth_users_away`);
     try {
       const res = await app.webhook.POST(webhookReq(checkoutExpired("evt_madeup_expired_0004", BIZ, null)));
@@ -269,6 +272,15 @@ describe.skipIf(!SERVER)("a business's own emails find its account on a real Pos
       expect(captureError).toHaveBeenCalledWith(
         expect.objectContaining({ code: "42P01" }),
         expect.objectContaining({ source: "billing.webhook.abandoned_checkout_email", eventId: "evt_madeup_expired_0004" }),
+      );
+
+      // The campaign page's referral code reads the same account: the page
+      // links without a code, and the failure is reported, not swallowed.
+      captureError.mockClear();
+      expect(await app.ownerCode.ownerReferralCode(BIZ)).toBeNull();
+      expect(captureError).toHaveBeenCalledWith(
+        expect.objectContaining({ code: "42P01" }),
+        expect.objectContaining({ source: "referrals.owner_code", businessId: BIZ }),
       );
     } finally {
       await direct.unsafe(`ALTER TABLE auth_users_away RENAME TO auth_users`);

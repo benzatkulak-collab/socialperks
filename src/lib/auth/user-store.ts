@@ -283,8 +283,9 @@ export function getUserByBusinessId(businessId: string): UserRecord | undefined 
   return undefined;
 }
 
-/** Where a business's own emails go: its account's address, and the name it signed up with. */
+/** A business's account: who owns it (its user id), where its emails go, and the name it signed up with. */
 export interface BusinessAccount {
+  id: string;
   email: string;
   name: string;
 }
@@ -304,10 +305,10 @@ export async function findBusinessAccount(businessId: string): Promise<BusinessA
   if (!usingDb) {
     await ensureUsersSeeded();
     const user = getUserByBusinessId(businessId);
-    return user ? { email: user.email, name: user.name } : null;
+    return user ? { id: user.id, email: user.email, name: user.name } : null;
   }
   const result = await db.query<BusinessAccount>(
-    `SELECT email, name FROM auth_users WHERE business_id = $1 ORDER BY created_at, id LIMIT 1`,
+    `SELECT id, email, name FROM auth_users WHERE business_id = $1 ORDER BY created_at, id LIMIT 1`,
     [businessId],
   );
   return result.rows[0] ?? null;

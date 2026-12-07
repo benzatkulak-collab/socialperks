@@ -31,6 +31,8 @@ const BIZ = `biz_${OWNER}`;
 const CREATOR = "usr_3c4d5e6f708192a3";
 const REFERRED_OWNER = "usr_4d5e6f708192a3b4";
 const REFERRED_BIZ = `biz_${REFERRED_OWNER}`;
+const LATE_OWNER = "usr_5e6f708192a3b4c5";
+const LATE_BIZ = `biz_${LATE_OWNER}`;
 
 /** Each column, the table its old foreign key pointed at, and that key's name. */
 const COLUMNS = [
@@ -89,6 +91,8 @@ async function instance() {
     codeRoute: await import("@/app/api/v1/referrals/code/route"),
     meRoute: await import("@/app/api/v1/referrals/me/route"),
     earningsRoute: await import("@/app/api/v1/influencers/me/earnings/route"),
+    users: await import("@/lib/auth/user-store"),
+    ownerCode: await import("@/lib/referrals/owner-code"),
   };
 }
 type Instance = Awaited<ReturnType<typeof instance>>;
@@ -353,6 +357,23 @@ describe.skipIf(!SERVER)("columns that hold the app's ids, on a real Postgres", 
     expect(await count("referral_codes")).toBe(2);
     expect(await count("referral_attributions")).toBe(1);
     expect(await count("influencer_earnings")).toBe(1);
+  });
+
+  it("the campaign page links with the owner's own code, the one the dashboard shows, for a business that signed up after the instance loaded its accounts", async () => {
+    const app = await instance();
+    // This instance loads its accounts (and makes auth_users); the business signs up after.
+    await app.users.ensureUsersSeeded();
+    await direct`
+      insert into auth_users (id, email, name, password_hash, role, business_id)
+      values (${LATE_OWNER}, 'late.madeup@example.test', 'Made-up Florist', 'not-a-real-hash', 'business', ${LATE_BIZ})`;
+
+    const fromPage = await app.ownerCode.ownerReferralCode(LATE_BIZ);
+    const fromDashboard = await app.codes.getOrCreateCode("business", LATE_OWNER);
+
+    expect(fromPage).toBe(fromDashboard.code);
+    const owners = await direct`
+      select business_id from referral_codes where business_id in (${LATE_OWNER}, ${LATE_BIZ})`;
+    expect(owners.map((r) => r.business_id)).toEqual([LATE_OWNER]);
   });
 
   it("referral columns already text, as the retired migrations made them, are left as they are; a uuid earnings table is still changed", async () => {
