@@ -22,6 +22,7 @@
 
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from "vitest";
 import postgres from "postgres";
+import { NextRequest } from "next/server";
 
 const SERVER = process.env.TEST_DATABASE_URL;
 const DATABASE = `sp_jsonb_columns_test_${process.pid}`;
@@ -40,6 +41,7 @@ async function instance() {
     migrate: await import("@/lib/db/migrate"),
     audit: await import("@/lib/audit-log"),
     repos: await import("@/lib/db/repositories"),
+    feedback: await import("@/app/api/v1/feedback/route"),
   };
 }
 
@@ -140,6 +142,60 @@ describe.skipIf(!SERVER)("jsonb columns on a real Postgres", () => {
         ["user:usr_9f8e7d6c5b4a3922", undefined],
         ["user:usr_9f8e7d6c5b4a3923", undefined],
       ]);
+    });
+  });
+
+  describe("analytics_events.data (feedback)", () => {
+    beforeEach(async () => {
+      await direct`delete from analytics_events`;
+    });
+
+    function feedbackReq(body: unknown, ip: string): NextRequest {
+      return new NextRequest("http://localhost/api/v1/feedback", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-forwarded-for": ip },
+        body: JSON.stringify(body),
+      });
+    }
+
+    it("POST /api/v1/feedback stores the feedback, its data as an object", async () => {
+      const res = await app.feedback.POST(
+        feedbackReq({ type: "nps", score: 4, message: "The perk page loads slowly.", context: { page: "/perks" } }, "203.0.113.7"),
+      );
+      expect(res.status).toBe(200);
+
+      const rows = await direct`
+        select type, entity_type, ip_address, jsonb_typeof(data) as kind, data from analytics_events`;
+      expect(rows.map((r) => ({ ...r }))).toEqual([
+        {
+          type: "feedback.nps",
+          entity_type: "feedback",
+          ip_address: "203.0.113.7",
+          kind: "object",
+          data: { score: 4, message: "The perk page loads slowly.", context: { page: "/perks" } },
+        },
+      ]);
+    });
+
+    it("feedback with no score or context stores them as null", async () => {
+      const res = await app.feedback.POST(feedbackReq({ type: "bug", message: "Button does nothing." }, "203.0.113.8"));
+      expect(res.status).toBe(200);
+
+      const [row] = await direct`select type, jsonb_typeof(data) as kind, data from analytics_events`;
+      expect({ ...row }).toEqual({
+        type: "feedback.bug",
+        kind: "object",
+        data: { score: null, message: "Button does nothing.", context: null },
+      });
+    });
+
+    it("a forwarded address longer than ip_address holds is cut to its 50 characters, not refused", async () => {
+      const long = `2001:db8::1${"0".repeat(49)}`;
+      const res = await app.feedback.POST(feedbackReq({ type: "other", message: "Long address." }, long));
+      expect(res.status).toBe(200);
+
+      const [row] = await direct`select ip_address from analytics_events`;
+      expect(row?.ip_address).toBe(long.slice(0, 50));
     });
   });
 
