@@ -8,25 +8,21 @@
  *   1. Authenticates the user (JWT/session — not API key; an API key
  *      cannot mint other API keys)
  *   2. Validates the requested scopes and redirect_uri
- *   3. Mints an API key bound to the user's business with the
- *      requested permissions
- *   4. Creates a short-lived (60s) authorization code mapped to that
- *      key
- *   5. Returns the code to the client, which redirects the user back
+ *   3. Saves the approval under a short-lived (60s) authorization code
+ *   4. Returns the code to the client, which redirects the user back
  *      to the agent's redirect_uri
  *
- * The plaintext API key is never returned here — only the code. The
- * agent exchanges the code for the key at /api/v1/agent-auth/token.
+ * No API key is made here. The agent exchanges the code at
+ * /api/v1/agent-auth/token, on whichever instance it reaches, and the key
+ * is made then: an approval the agent never collects leaves no key behind.
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, requireAuth, requireCsrf, rateLimit, parseBody, withTiming, apiKeysUnavailable, subscriptionsUnavailable } from "../../_shared";
-import { createApiKey } from "@/lib/auth/api-keys";
+import { ok, err, requireAuth, requireCsrf, rateLimit, parseBody, withTiming, serviceUnavailable, subscriptionsUnavailable } from "../../_shared";
 import {
-  createAuthorizationCode,
   isAcceptableRedirectUri,
   isValidScope,
-  scopesToPermissions,
+  saveAuthorization,
   type Scope,
 } from "@/lib/auth/agent-auth";
 import { getBusinessPlan, checkFeatureAccess } from "@/lib/billing/enforcement";
@@ -125,43 +121,29 @@ export const POST = withTiming(async (req: NextRequest) => {
     );
   }
 
-  // ── Mint the API key ───────────────────────────────────────────────
-  // The key is bound to the user's businessId with the scope-mapped
-  // permissions. The agentName encodes the agent's identity for audit
-  // logs and the dashboard's key-management UI.
-  let created;
-  try {
-    created = createApiKey({
-      businessId: user.businessId,
-      agentName: body.agentName,
-      permissions: scopesToPermissions(scopes),
-      // No expiresAt — agent keys persist until the user revokes
-      // them. (Adding an option to set TTL is a follow-up if we find
-      // users want time-limited delegations.)
-    });
-  } catch (e) {
-    console.error("[agent-auth] key creation failed", e);
-    return err("INTERNAL_ERROR", "Failed to mint API key. Please try again.", 500);
-  }
-  // The agent's calls can reach any instance, and only a key the database
-  // holds can be checked there: hand out no code for one it does not.
-  if (!(await created.saved)) {
-    return apiKeysUnavailable("The API key could not be saved, so none was created. Retry shortly.");
-  }
-
-  // ── Stash the plaintext under a single-use code ────────────────────
-  const code = createAuthorizationCode({
-    plaintext: created.plaintext,
+  // ── Save the approval under a single-use code ─────────────────────
+  // The key the exchange makes is bound to the user's businessId with the
+  // scope-mapped permissions, and named for the agent (audit logs and the
+  // dashboard's key list). It has no expiry: agent keys persist until the
+  // user revokes them.
+  // The exchange can reach any instance, and only an approval the database
+  // holds can be found there: hand out no code for one it does not.
+  const code = await saveAuthorization({
     businessId: user.businessId,
-    scope: scopes,
+    approvedBy: user.id,
     agentName: body.agentName,
+    scope: scopes,
+    redirectUri: body.redirectUri,
   });
+  if (!code) {
+    return serviceUnavailable("The approval could not be saved, so no code was made. Retry shortly.");
+  }
 
   await audit({
     action: "agent_auth.approved",
     actor: `user:${user.id}`,
     businessId: user.businessId,
-    resourceId: created.record.id,
+    resourceId: null,
     ok: true,
     meta: {
       agentName: body.agentName,
@@ -170,7 +152,7 @@ export const POST = withTiming(async (req: NextRequest) => {
     },
   });
 
-  // Return ONLY the code. The plaintext key is fetched via the token
+  // Return ONLY the code. The key is made and fetched at the token
   // exchange endpoint, which the agent calls server-to-server with no
   // browser involvement.
   return ok({ code });

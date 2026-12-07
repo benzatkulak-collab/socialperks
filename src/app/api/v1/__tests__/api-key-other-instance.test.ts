@@ -16,7 +16,9 @@
  *   - the dashboard reads the business's keys from the database, and a revoke
  *     is made in the database first, so either works on any instance;
  *   - a new key is handed out only once its row is in the database, and a
- *     revoke answers "revoked" only once the database says so; otherwise 503;
+ *     revoke answers "revoked" only once the database says so; otherwise 503
+ *     (an agent's key is made at its token exchange:
+ *     agent-auth-other-instance.test.ts);
  *   - the lookups are bounded: a made-up key's prefix is looked up at most
  *     once every 5 minutes, and an instance looks up at most 10 keys it does
  *     not hold at once, then 1 a second; past that it answers 503 to retry.
@@ -108,7 +110,6 @@ interface Instance {
   listKeys(): Promise<Response>;
   createKey(): Promise<Response>;
   revokeKey(id: string): Promise<Response>;
-  approveAgent(): Promise<Response>;
 }
 
 /** A new instance: every module, the key store included, loads again. */
@@ -118,7 +119,6 @@ async function startInstance(): Promise<Instance> {
   const webhooksRoute = await import("../webhooks/route");
   const keysRoute = await import("../api-keys/route");
   const keyRoute = await import("../api-keys/[id]/route");
-  const approveRoute = await import("../agent-auth/approve/route");
   const { signJWT } = await import("@/lib/auth");
   const { generateCsrfToken } = await import("@/lib/security/csrf");
   const { subscriptions } = await import("@/lib/billing/store");
@@ -154,14 +154,6 @@ async function startInstance(): Promise<Instance> {
       keysRoute.POST(request("/api/v1/api-keys", owner(), "POST", { agentName: "made-up agent", permissions: ["read", "write"] })),
     revokeKey: (id) =>
       keyRoute.DELETE(request(`/api/v1/api-keys/${id}`, owner(), "DELETE"), { params: Promise.resolve({ id }) }),
-    approveAgent: () =>
-      approveRoute.POST(
-        request("/api/v1/agent-auth/approve", owner(), "POST", {
-          agentName: "made-up agent",
-          scope: ["read.campaigns", "write.campaigns"],
-          redirectUri: "https://agent.example.test/callback",
-        }),
-      ),
   };
 }
 
@@ -297,16 +289,6 @@ describe("writes the other instances depend on", () => {
     const res = await Promise.race([pending, new Promise<null>((resolve) => setImmediate(() => resolve(null)))]);
 
     expect(res?.status).toBe(503);
-  });
-
-  it("an agent approval whose key the database refused hands out no code", async () => {
-    const here = await startInstance();
-    writesFail = true;
-
-    const res = await here.approveAgent();
-
-    expect(res.status).toBe(503);
-    expect((await res.json()).data?.code).toBeUndefined();
   });
 
   it("a revoke the database did not record answers 503, not revoked, and the key still works", async () => {

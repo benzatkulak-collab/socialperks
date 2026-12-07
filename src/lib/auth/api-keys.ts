@@ -30,6 +30,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { db, InMemoryConnection } from "@/lib/db/connection";
 import { audit } from "@/lib/audit-log";
 import { captureError } from "@/lib/monitoring";
+import { withinTimeout } from "@/lib/db/within-timeout";
 
 const usingDb = !(db instanceof InMemoryConnection);
 
@@ -145,6 +146,8 @@ export function generateApiKey(args: {
   env?: ApiKeyEnv;
   permissions?: string[];
   expiresAt?: Date | null;
+  /** The key's id, when the caller has to record it before the key is made. A uuid. */
+  id?: string;
 }): GeneratedApiKey {
   const env: ApiKeyEnv = args.env ?? "live";
   const prefixBytes = randomBytes(4);
@@ -156,7 +159,7 @@ export function generateApiKey(args: {
   // exercise generateApiKey alone don't store anything.
   // api_keys.id is a uuid column, which answers in this form: so one key has
   // one id on every instance.
-  const id = randomUUID();
+  const id = args.id ?? randomUUID();
   const now = new Date();
   return {
     plaintext,
@@ -340,17 +343,6 @@ const API_KEYS_QUERY_TIMEOUT_MS = 10_000;
  */
 const API_KEYS_WRITE_TIMEOUT_MS = 5_000;
 
-/** `work`, failed if it has not settled within `ms`. */
-function withinTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const gaveUp = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`api_keys query did not answer within ${ms} ms`)), ms);
-    // Never keep a process alive just to give up on a query.
-    (timer as { unref?: () => void }).unref?.();
-  });
-  return Promise.race([work, gaveUp]).finally(() => clearTimeout(timer));
-}
-
 // ─── Reading rows from the database ─────────────────────────────────────────
 
 /** Every query here selects these columns. */
@@ -454,6 +446,7 @@ async function lookUpPrefix(prefix: string): Promise<void> {
     const result = await withinTimeout(
       db.query<KeyRow>(`SELECT ${KEY_COLUMNS} FROM api_keys WHERE key_prefix = $1`, [prefix]),
       API_KEYS_QUERY_TIMEOUT_MS,
+      "api_keys query",
     );
     applyAnswer(store.findByPrefix(prefix), result.rows.filter((r) => r.key_prefix === prefix), readAt);
     noteAnswered(prefix, readAt);
@@ -511,6 +504,7 @@ export async function loadBusinessApiKeys(businessId: string): Promise<boolean> 
     const result = await withinTimeout(
       db.query<KeyRow>(`SELECT ${KEY_COLUMNS} FROM api_keys WHERE business_id = $1`, [businessId]),
       API_KEYS_QUERY_TIMEOUT_MS,
+      "api_keys query",
     );
     applyAnswer(store.forBusiness(businessId), result.rows.filter((r) => r.business_id === businessId), readAt);
     return true;
@@ -521,6 +515,40 @@ export async function loadBusinessApiKeys(businessId: string): Promise<boolean> 
 }
 
 // ─── Public API ─────────────────────────────────────────────────────────────
+
+/**
+ * The statement that saves a new key's row, with apiKeyInsertParams. Exported
+ * so a caller that makes a key inside a transaction of its own (the agent
+ * token exchange, src/lib/auth/agent-auth.ts) saves it the same way.
+ */
+export const INSERT_API_KEY_SQL = `INSERT INTO api_keys (id, business_id, agent_name, key_hash, key_prefix, permissions, active, last_used_at, expires_at, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+         ON CONFLICT (id) DO NOTHING`;
+
+/** INSERT_API_KEY_SQL's parameters for a key: its hash, never its plaintext. */
+export function apiKeyInsertParams(input: GeneratedApiKey): unknown[] {
+  const r = input.record;
+  return [
+    r.id,
+    r.businessId,
+    r.agentName,
+    hashApiKey(input.plaintext),
+    r.keyPrefix,
+    r.permissions,
+    r.active,
+    r.lastUsedAt,
+    r.expiresAt,
+    r.createdAt,
+  ];
+}
+
+/**
+ * Hold a key whose row a caller has just committed itself, so this instance
+ * checks it at once without reading it back.
+ */
+export function holdIssuedApiKey(input: GeneratedApiKey): void {
+  store.put({ ...input.record, keyHash: hashApiKey(input.plaintext), readAt: Date.now() });
+}
 
 /**
  * Save a fresh API key: into this instance at once, and into Postgres.
@@ -541,24 +569,9 @@ export async function persistApiKey(input: GeneratedApiKey): Promise<boolean> {
   }
   try {
     await withinTimeout(
-      db.query(
-        `INSERT INTO api_keys (id, business_id, agent_name, key_hash, key_prefix, permissions, active, last_used_at, expires_at, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
-         ON CONFLICT (id) DO NOTHING`,
-        [
-          stored.id,
-          stored.businessId,
-          stored.agentName,
-          stored.keyHash,
-          stored.keyPrefix,
-          stored.permissions,
-          stored.active,
-          stored.lastUsedAt,
-          stored.expiresAt,
-          stored.createdAt,
-        ],
-      ),
+      db.query(INSERT_API_KEY_SQL, apiKeyInsertParams(input)),
       API_KEYS_WRITE_TIMEOUT_MS,
+      "api_keys query",
     );
     stored.readAt = Date.now();
     return true;
@@ -671,6 +684,7 @@ export async function revokeApiKey(args: { id: string; businessId: string }): Pr
         [id, args.businessId],
       ),
       API_KEYS_WRITE_TIMEOUT_MS,
+      "api_keys query",
     );
     const row = result.rows[0];
     if (!row) return false;

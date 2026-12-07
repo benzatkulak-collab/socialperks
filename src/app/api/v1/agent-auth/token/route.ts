@@ -5,9 +5,11 @@
  * param at its redirect_uri after the user approves. It exchanges
  * that code at this endpoint for the actual API key.
  *
- * The code is single-use and 60-second TTL. After exchange the agent
- * stores the api_key as a long-lived credential and uses it for all
- * subsequent API + MCP calls.
+ * The code is single-use and 60-second TTL, on every instance. The API key
+ * is made here and returned once its row is saved; if it cannot be saved,
+ * the answer is 503 and the code still works until it expires. After
+ * exchange the agent stores the api_key as a long-lived credential and uses
+ * it for all subsequent API + MCP calls.
  *
  * No CSRF: this is an agent-to-server call (server-to-server in
  * practice), not a browser-originated mutating call. The code itself
@@ -20,8 +22,8 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, rateLimit, parseBody, withTiming } from "../../_shared";
-import { consumeAuthorizationCode } from "@/lib/auth/agent-auth";
+import { ok, err, rateLimit, parseBody, withTiming, apiKeysUnavailable } from "../../_shared";
+import { redeemAuthorization } from "@/lib/auth/agent-auth";
 import { audit } from "@/lib/audit-log";
 
 interface TokenBody {
@@ -63,17 +65,22 @@ export const POST = withTiming(async (req: NextRequest) => {
     return err("INVALID_GRANT", "code is invalid or expired.", 400);
   }
 
-  // Consume the code (single-use; deleted on this call regardless of
-  // success). Replay attempts return null here.
-  const entry = consumeAuthorizationCode(body.code);
-  if (!entry) {
+  // Exchange the code: single-use, and the key is made only now.
+  const entry = await redeemAuthorization(body.code);
+  if (entry.status === "invalid") {
     return err("INVALID_GRANT", "code is invalid, already used, or expired.", 400);
+  }
+  if (entry.status === "unavailable") {
+    return apiKeysUnavailable(
+      "The API key could not be saved, so none was issued. Retry shortly; the code works until it expires.",
+    );
   }
 
   await audit({
     action: "agent_auth.token_exchanged",
     actor: `agent:${entry.agentName}`,
     businessId: entry.businessId,
+    resourceId: entry.keyId,
     ok: true,
     meta: { scope: entry.scope },
   });
