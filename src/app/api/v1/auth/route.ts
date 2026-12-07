@@ -30,7 +30,7 @@ import {
 } from "@/lib/auth";
 import { createSeedData } from "@social-perks/shared/seed";
 import { emailProvider, passwordResetEmail, welcomeEmail } from "@/lib/email";
-import { eventPublisher } from "@/lib/realtime/publisher";
+import { publishEvent } from "@/lib/webhooks/publish";
 import { trackReferralSignup, hydrateReferrals, persistReferral } from "@/lib/referrals";
 import { findByCode, recordConversion } from "@/lib/referrals/codes";
 import {
@@ -422,7 +422,7 @@ export const POST = withTiming(async (req: NextRequest) => {
         console.error("[auth] welcome email failed:", e instanceof Error ? e.message : e);
       }
 
-      eventPublisher.publish("user.created", { userId, email: sanitizedEmail, role: userRole });
+      publishEvent("user.created", { userId, email: sanitizedEmail, role: userRole });
 
       // Track referral signup if a referral code was provided
       if (body.referralCode && typeof body.referralCode === "string") {

@@ -28,7 +28,7 @@ import { validateId, validateString, validateEnum } from "@/lib/security/validat
 import { emailProvider, submissionApprovedEmail, submissionRejectedEmail } from "@/lib/email";
 import { perkLinkUrl } from "@/lib/security/perk-link";
 import type { LaunchedCampaign } from "@/lib/types";
-import { eventPublisher } from "@/lib/realtime/publisher";
+import { publishEvent } from "@/lib/webhooks/publish";
 import {
   checkCompletionLimit,
   ensureUsageLoaded,
@@ -320,7 +320,7 @@ export const POST = withTiming(async (req: NextRequest) => {
   const eventType = dv.data === "approve" ? "submission.approved" : "submission.rejected";
   const reviewCampaign = campaignManager.getState(submission.campaignId);
   const reviewBusinessId = reviewCampaign?.businessId;
-  eventPublisher.publish(
+  publishEvent(
     eventType,
     { submissionId: sv.data, decision: dv.data, campaignName: reviewCampaign?.name },
     reviewBusinessId,

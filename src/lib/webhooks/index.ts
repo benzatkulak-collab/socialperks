@@ -1,14 +1,20 @@
 /**
  * Social Perks — Webhook Delivery System
  *
- * Reliable outbound webhook delivery with HMAC signing, exponential
- * backoff retries, failure tracking, and dead-letter handling.
+ * Outbound webhook delivery with HMAC signing, exponential backoff retry
+ * times, failure tracking, and dead-lettering.
  *
- * In-memory store now, ready for Postgres migration.
+ * Endpoints and deliveries are kept in the database (./storage.ts), so a
+ * webhook registered on one serverless instance is listed, changed and sent
+ * to from every other; without a database (dev, tests), in this instance's
+ * memory. Routes that publish an event reach the webhooks through
+ * publishEvent (./publish.ts), which sends after the response.
  */
 
-import { createHmac } from "crypto";
-import { eventPublisher } from "@/lib/realtime/publisher";
+import { createHmac, randomUUID } from "crypto";
+import { db, InMemoryConnection } from "@/lib/db/connection";
+import { captureError } from "@/lib/monitoring";
+import { memoryWebhookStorage, postgresWebhookStorage, type WebhookStorage } from "./storage";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -90,23 +96,25 @@ const FAILING_THRESHOLD = 3;
 /** Threshold for auto-deactivating a webhook */
 const INACTIVE_THRESHOLD = 10;
 
+/**
+ * A send that has not answered by then has failed. It runs after the response
+ * (publishEvent) or while a person waits (a manual retry), and either way
+ * inside the platform's own time limit: Netlify's default is 10 seconds.
+ */
+const WEBHOOK_SEND_TIMEOUT_MS = 5_000;
+
+/** The most of a receiver's answer kept on its delivery. */
+const RESPONSE_KEPT_CHARS = 1024;
+
 // ─── ID Generation ──────────────────────────────────────────────────────────
 
-let webhookCounter = 0;
-let deliveryCounter = 0;
-
+/** Unique across instances: nothing here counts per instance. */
 function generateWebhookId(): string {
-  webhookCounter += 1;
-  return `whk_${crypto.randomUUID().slice(0, 12)}_${webhookCounter}`;
-}
-
-function generateDeliveryId(): string {
-  deliveryCounter += 1;
-  return `dlv_${crypto.randomUUID().slice(0, 12)}_${deliveryCounter}`;
+  return `whk_${randomUUID().replace(/-/g, "")}`;
 }
 
 function generateSecret(): string {
-  return `whsec_${crypto.randomUUID().replace(/-/g, "")}`;
+  return `whsec_${randomUUID().replace(/-/g, "")}`;
 }
 
 // ─── HMAC Signing ───────────────────────────────────────────────────────────
@@ -143,10 +151,13 @@ export function verifySignature(
 
 // ─── Webhook Store ──────────────────────────────────────────────────────────
 
+/**
+ * Every method that reads or writes rejects if the database failed or did not
+ * answer in time: a route answers 503 then, never an empty list or "not
+ * found". dispatchEvent alone never rejects.
+ */
 class WebhookStore {
-  private webhooks = new Map<string, WebhookEndpoint>();
-  private deliveries = new Map<string, WebhookDelivery>();
-  private initialized = false;
+  constructor(private readonly storage: WebhookStorage) {}
 
   // ── Registration ──────────────────────────────────────────────────────
 
@@ -154,11 +165,7 @@ class WebhookStore {
    * Register a new webhook endpoint for a business.
    * Generates a unique signing secret for the endpoint.
    */
-  registerWebhook(
-    businessId: string,
-    url: string,
-    events: string[]
-  ): WebhookEndpoint {
+  async registerWebhook(businessId: string, url: string, events: string[]): Promise<WebhookEndpoint> {
     const webhook: WebhookEndpoint = {
       id: generateWebhookId(),
       businessId,
@@ -172,346 +179,188 @@ class WebhookStore {
       lastFailure: null,
       createdAt: new Date().toISOString(),
     };
-
-    this.webhooks.set(webhook.id, webhook);
+    await this.storage.insertEndpoint(webhook);
     return webhook;
   }
 
   /**
    * Remove (deactivate) a webhook endpoint. Does not delete history.
    */
-  removeWebhook(webhookId: string): boolean {
-    const webhook = this.webhooks.get(webhookId);
-    if (!webhook) return false;
-    webhook.status = "inactive";
-    return true;
+  removeWebhook(webhookId: string): Promise<boolean> {
+    return this.storage.deactivateEndpoint(webhookId);
   }
 
   /**
-   * Update webhook properties.
+   * Update webhook properties. Reactivating resets the failure count.
    */
   updateWebhook(
     webhookId: string,
     updates: Partial<Pick<WebhookEndpoint, "url" | "events" | "status">>
-  ): WebhookEndpoint | null {
-    const webhook = this.webhooks.get(webhookId);
-    if (!webhook) return null;
-
-    if (updates.url !== undefined) webhook.url = updates.url;
-    if (updates.events !== undefined) webhook.events = [...updates.events];
-    if (updates.status !== undefined) {
-      webhook.status = updates.status;
-      // Reset failure count when manually reactivating
-      if (updates.status === "active") {
-        webhook.failureCount = 0;
-      }
-    }
-
-    return { ...webhook };
+  ): Promise<WebhookEndpoint | null> {
+    return this.storage.updateEndpoint(webhookId, updates);
   }
 
   /**
    * List all webhooks for a business.
    */
-  getWebhooks(businessId: string): WebhookEndpoint[] {
-    const results: WebhookEndpoint[] = [];
-    for (const webhook of this.webhooks.values()) {
-      if (webhook.businessId === businessId) {
-        results.push({ ...webhook });
-      }
-    }
-    return results;
+  getWebhooks(businessId: string): Promise<WebhookEndpoint[]> {
+    return this.storage.listEndpoints(businessId);
   }
 
   /**
    * Get a single webhook by ID.
    */
-  getWebhook(webhookId: string): WebhookEndpoint | null {
-    const webhook = this.webhooks.get(webhookId);
-    return webhook ? { ...webhook } : null;
+  getWebhook(webhookId: string): Promise<WebhookEndpoint | null> {
+    return this.storage.getEndpoint(webhookId);
   }
 
   // ── Delivery ──────────────────────────────────────────────────────────
 
   /**
-   * Deliver an event to all matching webhooks for a given business.
-   * Creates a pending delivery record for each matching webhook.
-   * Returns the created delivery IDs.
+   * Create a pending delivery for each of the business's webhooks that takes
+   * this event type. Returns the created delivery IDs. An event with no
+   * business is delivered to no webhook.
    */
-  deliverEvent(
-    eventType: string,
-    payload: unknown,
-    businessId?: string
-  ): string[] {
-    const deliveryIds: string[] = [];
-
-    for (const webhook of this.webhooks.values()) {
-      // Must match business (if specified)
-      if (businessId && webhook.businessId !== businessId) continue;
-
-      // Must be active or failing (not inactive)
-      if (webhook.status === "inactive") continue;
-
-      // Must subscribe to this event type
-      if (!webhook.events.includes(eventType) && !webhook.events.includes("*")) {
-        continue;
-      }
-
-      const delivery: WebhookDelivery = {
-        id: generateDeliveryId(),
-        webhookId: webhook.id,
-        eventType,
-        payload,
-        status: "pending",
-        statusCode: null,
-        attempts: 0,
-        maxAttempts: MAX_ATTEMPTS,
-        nextRetry: new Date().toISOString(),
-        response: null,
-        error: null,
-        createdAt: new Date().toISOString(),
-        deliveredAt: null,
-      };
-
-      this.deliveries.set(delivery.id, delivery);
-      deliveryIds.push(delivery.id);
-
-      // Update webhook last triggered
-      webhook.lastTriggered = delivery.createdAt;
-    }
-
-    return deliveryIds;
+  async deliverEvent(eventType: string, payload: unknown, businessId?: string): Promise<string[]> {
+    if (!businessId) return [];
+    return this.storage.queueDeliveries({ businessId, eventType, payload, maxAttempts: MAX_ATTEMPTS });
   }
 
   /**
-   * Attempt to deliver a webhook payload via HTTP.
-   * Handles success, failure, retry scheduling, and dead-lettering.
+   * Queue an event for the business's webhooks and send each delivery once.
+   * Never rejects: a failure is recorded on the delivery, or reported.
    */
-  async attemptDelivery(deliveryId: string): Promise<WebhookDelivery | null> {
-    const delivery = this.deliveries.get(deliveryId);
-    if (!delivery) return null;
-
-    const webhook = this.webhooks.get(delivery.webhookId);
-    if (!webhook) {
-      delivery.status = "dead";
-      delivery.error = "Webhook endpoint not found";
-      return { ...delivery };
+  async dispatchEvent(eventType: string, payload: unknown, businessId?: string): Promise<void> {
+    let ids: string[];
+    try {
+      ids = await this.deliverEvent(eventType, payload, businessId);
+    } catch (e) {
+      captureError(e, { source: "webhooks.queue" });
+      return;
     }
+    await Promise.all(
+      ids.map((id) =>
+        this.attemptDelivery(id).catch((e: unknown) => {
+          captureError(e, { source: "webhooks.send" });
+        }),
+      ),
+    );
+  }
 
-    delivery.attempts += 1;
+  /**
+   * Attempt to deliver a webhook payload via HTTP, and record the result:
+   * delivered, failed with a retry time, or dead after the last attempt.
+   * Automatic sends stop at the last attempt: a delivery with none left is
+   * returned as it is, unsent. A person's retry (`manual`, the deliveries
+   * route) may send a dead delivery once more.
+   */
+  async attemptDelivery(deliveryId: string, options?: { manual?: boolean }): Promise<WebhookDelivery | null> {
+    const claim = await this.storage.claimAttempt(deliveryId, options?.manual === true);
+    if (!claim) return null;
+    if (!claim.claimed) return claim.delivery;
+    const { delivery, url, secret } = claim;
 
     const body = JSON.stringify({
       event: delivery.eventType,
       payload: delivery.payload,
       deliveryId: delivery.id,
-      webhookId: webhook.id,
+      webhookId: delivery.webhookId,
       timestamp: new Date().toISOString(),
     });
 
-    const signature = signPayload(body, webhook.secret);
-
+    let failure: { error: string; statusCode: number | null };
     try {
-      const response = await fetch(webhook.url, {
+      const response = await fetch(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-SocialPerks-Signature": signature,
+          "X-SocialPerks-Signature": signPayload(body, secret),
           "X-SocialPerks-Event": delivery.eventType,
           "X-SocialPerks-Delivery": delivery.id,
           "User-Agent": "SocialPerks-Webhooks/1.0",
         },
         body,
-        signal: AbortSignal.timeout(30_000), // 30s timeout
+        signal: AbortSignal.timeout(WEBHOOK_SEND_TIMEOUT_MS),
       });
 
-      delivery.statusCode = response.status;
-
       if (response.ok) {
-        // Success
-        delivery.status = "delivered";
-        delivery.deliveredAt = new Date().toISOString();
-        delivery.nextRetry = null;
-
+        let text: string | null;
         try {
-          delivery.response = await response.text();
-          // Truncate long responses
-          if (delivery.response.length > 1024) {
-            delivery.response = delivery.response.slice(0, 1024) + "...[truncated]";
-          }
+          text = await response.text();
+          if (text.length > RESPONSE_KEPT_CHARS) text = text.slice(0, RESPONSE_KEPT_CHARS) + "...[truncated]";
         } catch {
-          delivery.response = null;
+          text = null;
         }
-
-        // Reset failure count on success
-        webhook.failureCount = 0;
-        if (webhook.status === "failing") {
-          webhook.status = "active";
-        }
-        webhook.lastSuccess = delivery.deliveredAt;
-      } else {
-        // HTTP error (4xx/5xx)
-        this.handleDeliveryFailure(
-          delivery,
-          webhook,
-          `HTTP ${response.status}: ${response.statusText}`
-        );
+        const recorded = await this.storage.recordSuccess({
+          deliveryId,
+          attempt: delivery.attempts,
+          statusCode: response.status,
+          response: text,
+        });
+        return recorded ?? this.storage.getDelivery(deliveryId);
       }
+      failure = { error: `HTTP ${response.status}: ${response.statusText}`, statusCode: response.status };
     } catch (error: unknown) {
       // Network error / timeout
-      const message =
-        error instanceof Error ? error.message : "Unknown fetch error";
-      this.handleDeliveryFailure(delivery, webhook, message);
+      failure = { error: error instanceof Error ? error.message : "Unknown fetch error", statusCode: null };
     }
 
-    return { ...delivery };
+    const delayMs = RETRY_DELAYS_MS[delivery.attempts - 1] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1];
+    const recorded = await this.storage.recordFailure({
+      deliveryId,
+      attempt: delivery.attempts,
+      statusCode: failure.statusCode,
+      error: failure.error,
+      nextRetryAt: new Date(Date.now() + delayMs).toISOString(),
+      failingAfter: FAILING_THRESHOLD,
+      inactiveAfter: INACTIVE_THRESHOLD,
+    });
+    return recorded ?? this.storage.getDelivery(deliveryId);
   }
 
   /**
-   * Handle a failed delivery attempt: schedule retry or dead-letter.
-   */
-  private handleDeliveryFailure(
-    delivery: WebhookDelivery,
-    webhook: WebhookEndpoint,
-    errorMessage: string
-  ): void {
-    delivery.error = errorMessage;
-    webhook.failureCount += 1;
-    webhook.lastFailure = new Date().toISOString();
-
-    if (delivery.attempts >= delivery.maxAttempts) {
-      // Exhausted all retries → dead letter
-      delivery.status = "dead";
-      delivery.nextRetry = null;
-    } else {
-      // Schedule next retry with exponential backoff
-      delivery.status = "failed";
-      const delayMs = RETRY_DELAYS_MS[delivery.attempts - 1] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1];
-      delivery.nextRetry = new Date(Date.now() + delayMs).toISOString();
-    }
-
-    // Update webhook status based on consecutive failure count
-    if (webhook.failureCount >= INACTIVE_THRESHOLD) {
-      webhook.status = "inactive";
-    } else if (webhook.failureCount >= FAILING_THRESHOLD) {
-      webhook.status = "failing";
-    }
-  }
-
-  /**
-   * Find all deliveries due for retry and process them.
+   * Find the failed deliveries due for retry and attempt each.
    * Returns the results of all retry attempts.
    */
   async retryFailedDeliveries(): Promise<WebhookDelivery[]> {
-    const now = new Date().toISOString();
     const results: WebhookDelivery[] = [];
-
-    for (const delivery of this.deliveries.values()) {
-      if (
-        delivery.status === "failed" &&
-        delivery.nextRetry &&
-        delivery.nextRetry <= now
-      ) {
-        const result = await this.attemptDelivery(delivery.id);
-        if (result) results.push(result);
-      }
+    for (const id of await this.storage.dueDeliveryIds(100)) {
+      const result = await this.attemptDelivery(id);
+      if (result) results.push(result);
     }
-
     return results;
   }
 
   // ── Delivery Queries ──────────────────────────────────────────────────
 
   /**
-   * List deliveries for a specific webhook, optionally filtered by status.
+   * List deliveries for a specific webhook, newest first, optionally
+   * filtered by status.
    */
   getDeliveries(
     webhookId: string,
     options?: { status?: WebhookDelivery["status"]; limit?: number }
-  ): WebhookDelivery[] {
-    const results: WebhookDelivery[] = [];
-    const limit = options?.limit ?? 50;
-
-    for (const delivery of this.deliveries.values()) {
-      if (delivery.webhookId !== webhookId) continue;
-      if (options?.status && delivery.status !== options.status) continue;
-      results.push({ ...delivery });
-    }
-
-    // Sort by creation date descending (newest first)
-    results.sort(
-      (a, b) =>
-        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
-
-    return results.slice(0, limit);
+  ): Promise<WebhookDelivery[]> {
+    return this.storage.listDeliveries(webhookId, { status: options?.status, limit: options?.limit ?? 50 });
   }
 
   /**
    * Get a single delivery by ID.
    */
-  getDelivery(deliveryId: string): WebhookDelivery | null {
-    const delivery = this.deliveries.get(deliveryId);
-    return delivery ? { ...delivery } : null;
+  getDelivery(deliveryId: string): Promise<WebhookDelivery | null> {
+    return this.storage.getDelivery(deliveryId);
   }
 
-  // ── Event Publisher Integration ───────────────────────────────────────
+  // ── Testing ───────────────────────────────────────────────────────────
 
-  /**
-   * Subscribe to the event publisher so webhooks fire automatically
-   * for every published event. Call once at startup.
-   */
-  initEventSubscription(): () => void {
-    if (this.initialized) {
-      return () => {}; // Already subscribed
-    }
-    this.initialized = true;
-
-    const unsubscribe = eventPublisher.subscribe((event) => {
-      const deliveryIds = this.deliverEvent(
-        event.type,
-        event.data,
-        event.businessId
-      );
-
-      // Fire-and-forget: attempt delivery asynchronously for each
-      for (const id of deliveryIds) {
-        this.attemptDelivery(id).catch(() => {
-          // Delivery errors are recorded on the delivery itself
-        });
-      }
-    });
-
-    return () => {
-      unsubscribe();
-      this.initialized = false;
-    };
-  }
-
-  // ── Diagnostics / Testing ─────────────────────────────────────────────
-
-  /** Total registered webhooks */
-  get webhookCount(): number {
-    return this.webhooks.size;
-  }
-
-  /** Total delivery records */
-  get deliveryCount(): number {
-    return this.deliveries.size;
-  }
-
-  /** Clear all data. For testing only. */
+  /** Clear all data held in memory. For testing only. */
   _reset(): void {
-    this.webhooks.clear();
-    this.deliveries.clear();
-    this.initialized = false;
-    webhookCounter = 0;
-    deliveryCounter = 0;
+    this.storage.reset();
   }
 }
 
 // ─── Singleton ──────────────────────────────────────────────────────────────
 
-export const webhookStore = new WebhookStore();
-
-// Auto-initialize event subscription so webhooks fire for all published events
-webhookStore.initEventSubscription();
+export const webhookStore = new WebhookStore(
+  db instanceof InMemoryConnection ? memoryWebhookStorage() : postgresWebhookStorage(db),
+);

@@ -26,7 +26,7 @@ import type { CampaignState, CampaignLifecycle } from "@/lib/campaign-state-mach
 import { persistLifecycle, ensureBusinessCampaignsLoaded, ensureCampaignLoadedChecked } from "@/lib/campaign-state-machine/persist";
 import { validateId, validateString, validateNumber, validateEnum } from "@/lib/security/validate";
 import { requireOwnership } from "@/lib/security/owner";
-import { eventPublisher } from "@/lib/realtime/publisher";
+import { publishEvent } from "@/lib/webhooks/publish";
 import { findAction, findPlatform } from "@/lib/platforms";
 import { loadActiveLifecycles, findStoredCampaignIds } from "@/lib/campaign-state-machine/persist";
 import { getCampaignBusinesses } from "@/lib/campaign-business";
@@ -430,7 +430,7 @@ export const POST = withTiming(async (req: NextRequest) => {
     // Awaited before answering: see persistLifecycle.
     await persistLifecycle(lifecycle, { name: nv.data, actions: body.actions });
 
-    eventPublisher.publish("campaign.created", { campaignId, name: nv.data }, bv.data);
+    publishEvent("campaign.created", { campaignId, name: nv.data }, bv.data);
     recordUsage(tenant.tenantId, "campaigns_created");
 
     return ok(
@@ -519,15 +519,15 @@ export const PUT = withTiming(async (req: NextRequest) => {
       switch (actionV.data) {
         case "pause":
           updated = campaignManager.pause(cv.data, user.id, reason);
-          eventPublisher.publish("campaign.paused", { campaignId: cv.data, reason }, lifecycle.businessId);
+          publishEvent("campaign.paused", { campaignId: cv.data, reason }, lifecycle.businessId);
           break;
         case "resume":
           updated = campaignManager.resume(cv.data, user.id);
-          eventPublisher.publish("campaign.resumed", { campaignId: cv.data }, lifecycle.businessId);
+          publishEvent("campaign.resumed", { campaignId: cv.data }, lifecycle.businessId);
           break;
         case "end":
           updated = campaignManager.end(cv.data, user.id, reason);
-          eventPublisher.publish("campaign.ended", { campaignId: cv.data, reason }, lifecycle.businessId);
+          publishEvent("campaign.ended", { campaignId: cv.data, reason }, lifecycle.businessId);
           break;
       }
 
@@ -652,7 +652,7 @@ export const PUT = withTiming(async (req: NextRequest) => {
     discountType: typeof updates.discountType === "string" ? updates.discountType : undefined,
   });
 
-  eventPublisher.publish(
+  publishEvent(
     "campaign.updated",
     { campaignId: cv.data, updates },
     lifecycle.businessId

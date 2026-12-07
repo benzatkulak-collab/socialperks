@@ -2,8 +2,10 @@
  * Event Publisher — lightweight pub/sub singleton for wiring API routes
  * to the SSE endpoint.
  *
- * API routes call `eventPublisher.publish(type, data, businessId?)`.
- * The SSE endpoint subscribes and forwards events to connected streams.
+ * API routes publish through `publishEvent(type, data, businessId?)`
+ * (src/lib/webhooks/publish.ts), which calls `eventPublisher.publish` and
+ * sends the business's webhooks too. The SSE endpoint subscribes and
+ * forwards events to connected streams.
  */
 
 export interface PublishedEvent {
