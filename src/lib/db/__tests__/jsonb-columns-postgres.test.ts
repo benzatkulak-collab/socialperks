@@ -20,7 +20,9 @@
  * Skipped otherwise. All ids, names, addresses and handles here are made up.
  */
 
-import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import postgres from "postgres";
 import { NextRequest } from "next/server";
 
@@ -322,6 +324,141 @@ describe.skipIf(!SERVER)("jsonb columns on a real Postgres", () => {
       expect((await app.repos.influencerRepo.findMany({})).data.map((i) => [i.rate_card, i.portfolio])).toEqual([[RATES, PORTFOLIO]]);
       const changed = await app.repos.influencerRepo.update(made.id, { bio: "Made up." });
       expect([changed?.rate_card, changed?.portfolio]).toEqual([RATES, PORTFOLIO]);
+    });
+  });
+
+  // The SQL Ben would run on production, exactly as the doc has it.
+  describe("the cleanup in docs/jsonb-string-rows.md", () => {
+    const doc = readFileSync(path.join(process.cwd(), "docs/jsonb-string-rows.md"), "utf8");
+    const [count, rewrite, check, notJson] = [...doc.matchAll(/```sql\n([\s\S]*?)```/g)].map((m) => m[1]);
+
+    async function counts(sql: string): Promise<Record<string, number>> {
+      const rows = await direct.unsafe(sql);
+      return Object.fromEntries(rows.map((r) => [r.col as string, Number(r.count)]));
+    }
+
+    const NONE = {
+      "audit_log.meta": 0,
+      "users.preferences": 0,
+      "businesses.social_links": 0,
+      "influencers.rate_card": 0,
+      "influencers.portfolio": 0,
+      "analytics_events.data": 0,
+    };
+
+    const RATES = { instagram_post: 150 };
+    const PORTFOLIO = [{ url: "https://example.test/post/2" }];
+    const LINKS = [{ platform: "instagram", handle: "@madeup.florist" }];
+
+    /** One string row in each column, as a write before the fix left it. Returns the ids. */
+    async function stringRows() {
+      const user = await app.repos.userRepo.create({ email: "florist@example.test", name: "Madeup Florist", role: "influencer" });
+      await asWrittenBeforeTheFix("users", "preferences", user.id, { theme: "dark" });
+      const business = await app.repos.businessRepo.create({ name: "Madeup Florist", type: "florist", email: "shop@madeup-florist.example.test" });
+      await asWrittenBeforeTheFix("businesses", "social_links", business.id, LINKS);
+      const influencer = await app.repos.influencerRepo.create({ user_id: user.id, display_name: "Madeup Florist" });
+      await asWrittenBeforeTheFix("influencers", "rate_card", influencer.id, RATES);
+      await asWrittenBeforeTheFix("influencers", "portfolio", influencer.id, PORTFOLIO);
+      await direct`
+        insert into audit_log (action, actor, ok, meta)
+        values ('api_key.created', 'user:usr_5e4d3c2b1a096877', true, to_jsonb(${JSON.stringify({ keyId: "key_madeup_0003" })}::text))`;
+      await direct`
+        insert into analytics_events (type, entity_id, entity_type, data)
+        values ('feedback.other', gen_random_uuid(), 'feedback', to_jsonb(${JSON.stringify({ score: null, message: "Made up." })}::text))`;
+      return { user, business, influencer };
+    }
+
+    beforeEach(async () => {
+      await direct`delete from audit_log`;
+      await direct`delete from analytics_events`;
+      await direct`delete from influencers`;
+      await direct`delete from users`;
+      await direct`delete from businesses`;
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+    });
+
+    // A test that fails with the plan's transaction open must not leave it
+    // open for the next one. With none open, ROLLBACK only warns.
+    afterEach(async () => {
+      await direct.unsafe("ROLLBACK");
+    });
+
+    it("has its four SQL blocks", () => {
+      expect([count, rewrite, check, notJson].every(Boolean)).toBe(true);
+      expect(rewrite).toMatch(/^\s*BEGIN;/);
+    });
+
+    it("turns every string back into its object or array, and a second run changes nothing", async () => {
+      const { user, business, influencer } = await stringRows();
+      expect(await counts(count)).toEqual({
+        "audit_log.meta": 1,
+        "users.preferences": 1,
+        "businesses.social_links": 1,
+        "influencers.rate_card": 1,
+        "influencers.portfolio": 1,
+        "analytics_events.data": 1,
+      });
+
+      await direct.unsafe(rewrite);
+      expect(await counts(check)).toEqual(NONE);
+      await direct.unsafe("COMMIT");
+
+      expect(await counts(count)).toEqual(NONE);
+      expect(await typesOf("users", user.id, ["preferences"])).toEqual({ preferences: "object" });
+      expect(await typesOf("businesses", business.id, ["social_links"])).toEqual({ social_links: "array" });
+      expect(await typesOf("influencers", influencer.id, ["rate_card", "portfolio"])).toEqual({ rate_card: "object", portfolio: "array" });
+      const [audit] = await direct`select meta->>'keyId' as key_id from audit_log`;
+      expect(audit.key_id).toBe("key_madeup_0003");
+      const [event] = await direct`select data->>'message' as message from analytics_events`;
+      expect(event.message).toBe("Made up.");
+
+      // The app reads the same values as before the cleanup.
+      expect((await app.repos.userRepo.findById(user.id))?.preferences).toEqual({ theme: "dark" });
+      expect((await app.repos.businessRepo.findById(business.id))?.social_links).toEqual(LINKS);
+      const read = await app.repos.influencerRepo.findById(influencer.id);
+      expect([read?.rate_card, read?.portfolio]).toEqual([RATES, PORTFOLIO]);
+
+      await direct.unsafe(rewrite);
+      expect(await counts(check)).toEqual(NONE);
+      await direct.unsafe("COMMIT");
+      expect(await counts(count)).toEqual(NONE);
+    });
+
+    it("the check before committing finds a value of the wrong shape in each column, and ROLLBACK leaves the strings", async () => {
+      const user = await app.repos.userRepo.create({ email: "grocer@example.test", name: "Madeup Grocer", role: "influencer" });
+      await asWrittenBeforeTheFix("users", "preferences", user.id, ["not", "an", "object"]);
+      const business = await app.repos.businessRepo.create({ name: "Madeup Grocer", type: "grocer", email: "shop@madeup-grocer.example.test" });
+      await asWrittenBeforeTheFix("businesses", "social_links", business.id, { not: "an array" });
+      const influencer = await app.repos.influencerRepo.create({ user_id: user.id, display_name: "Madeup Grocer" });
+      await asWrittenBeforeTheFix("influencers", "rate_card", influencer.id, [150]);
+      await asWrittenBeforeTheFix("influencers", "portfolio", influencer.id, { url: "https://example.test/post/3" });
+      await direct`
+        insert into audit_log (action, actor, ok, meta)
+        values ('auth.logout', 'user:usr_5e4d3c2b1a096879', true, to_jsonb('[]'::text))`;
+      await direct`
+        insert into analytics_events (type, entity_id, entity_type, data)
+        values ('feedback.other', gen_random_uuid(), 'feedback', to_jsonb('"text"'::text))`;
+
+      await direct.unsafe(rewrite);
+      const allOne = Object.fromEntries(Object.keys(NONE).map((col) => [col, 1]));
+      expect(await counts(check)).toEqual(allOne);
+      await direct.unsafe("ROLLBACK");
+
+      expect(await counts(count)).toEqual(allOne);
+    });
+
+    it("changes nothing when a string is not JSON, and step 4 finds that row", async () => {
+      await stringRows();
+      await direct`
+        insert into audit_log (action, actor, ok, meta)
+        values ('auth.login_failed', 'user:usr_5e4d3c2b1a096878', false, to_jsonb('not json'::text))`;
+
+      await expect(direct.unsafe(rewrite)).rejects.toThrow(/invalid input syntax for type json/);
+      await direct.unsafe("ROLLBACK");
+
+      expect((await counts(count))["audit_log.meta"]).toBe(2);
+      const found = await direct.unsafe(notJson);
+      expect(found.map((r) => r.meta)).toEqual(["not json"]);
     });
   });
 });
