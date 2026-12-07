@@ -61,10 +61,20 @@ interface StoredApiKey extends ApiKeyRecord {
   keyHash: string;
   /**
    * When this instance last knew this row to be what the database holds, in
-   * ms since the epoch: when it read the row, or wrote it itself. Infinity
-   * while this instance's own insert of the row is still in flight.
+   * ms since the epoch: when it sent the read that brought the row, or when
+   * its own write of the row was answered. Infinity while this instance's own
+   * insert of the row is still in flight. How OLD the copy is
+   * (API_KEY_TRUST_MS, API_KEY_RECHECK_MS); which of two copies is newer is
+   * `seq`.
    */
   readAt: number;
+  /**
+   * The same moment as a place in this instance's order of reads and writes
+   * (stampNow): a larger number is newer. Infinity while this instance's own
+   * insert of the row is still in flight. Unlike readAt, two reads in the
+   * same millisecond get different numbers.
+   */
+  seq: number;
 }
 
 /** Strip the keyHash field for public exposure. */
@@ -362,7 +372,35 @@ interface KeyRow {
   created_at: string | Date;
 }
 
-function fromRow(r: KeyRow, readAt: number, held: StoredApiKey | null): StoredApiKey {
+/** When a read was sent, or a write answered: a row copy's readAt and seq. */
+interface Stamp {
+  readAt: number;
+  seq: number;
+}
+
+let lastSeq = 0;
+
+/**
+ * Stamp a read as it is sent, or a write as the database answers it.
+ *
+ * Which of two answers is newer is decided by `seq`, a count, never by the
+ * time: a key check reads the key by its prefix and the dashboard reads the
+ * business's keys, and the two often go out in the same millisecond, where
+ * the one sent second must win. A count also never steps back with the clock.
+ */
+function stampNow(): Stamp {
+  lastSeq += 1;
+  return { readAt: Date.now(), seq: lastSeq };
+}
+
+/** This instance has just written `r` itself: newer than the answer to any read sent before now. */
+function markWritten(r: StoredApiKey): void {
+  const at = stampNow();
+  r.readAt = at.readAt;
+  r.seq = at.seq;
+}
+
+function fromRow(r: KeyRow, at: Stamp, held: StoredApiKey | null): StoredApiKey {
   const lastUsed = r.last_used_at ? new Date(r.last_used_at) : null;
   const heldUse = held?.lastUsedAt ?? null;
   return {
@@ -379,29 +417,31 @@ function fromRow(r: KeyRow, readAt: number, held: StoredApiKey | null): StoredAp
     lastUsedAt: heldUse && (!lastUsed || heldUse > lastUsed) ? heldUse : lastUsed,
     createdAt: new Date(r.created_at),
     expiresAt: r.expires_at ? new Date(r.expires_at) : null,
-    readAt,
+    readAt: at.readAt,
+    seq: at.seq,
   };
 }
 
 /**
  * Make this instance's copy of some rows what the database answered. `held`
  * is every row this instance holds in the query's scope (a prefix, or a
- * business), and `rows` the answer to a query sent at `readAt`. A row this
- * instance wrote or read since `readAt` (in the same millisecond included) may
- * be newer than the answer, and is kept: a revoke made here while the query
- * was out must not be undone by it. A row the answer lacks is no longer in the
- * database, and is dropped.
+ * business), and `rows` the answer to the query stamped `sent` as it went
+ * out. A row this instance read or wrote after that (a larger seq) may be
+ * newer than the answer, and is kept: a revoke made here while the query was
+ * out must not be undone by it. Every other row is replaced by the answer,
+ * even one read in the same millisecond, and a row the answer lacks is no
+ * longer in the database, and is dropped.
  */
-function applyAnswer(held: StoredApiKey[], rows: KeyRow[], readAt: number): void {
+function applyAnswer(held: StoredApiKey[], rows: KeyRow[], sent: Stamp): void {
   const answered = new Map<string, KeyRow>();
   for (const r of rows) answered.set(canonicalKeyId(r.id) ?? r.id, r);
   for (const h of held) {
-    if (h.readAt < readAt && !answered.has(h.id)) store.remove(h.id);
+    if (h.seq < sent.seq && !answered.has(h.id)) store.remove(h.id);
   }
   for (const [id, r] of answered) {
     const h = store.get(id);
-    if (h && h.readAt >= readAt) continue;
-    store.put(fromRow(r, readAt, h));
+    if (h && h.seq > sent.seq) continue;
+    store.put(fromRow(r, sent, h));
   }
 }
 
@@ -441,15 +481,15 @@ const lookups = new Map<string, Promise<void>>();
 let lastFailedAt = Number.NEGATIVE_INFINITY;
 
 async function lookUpPrefix(prefix: string): Promise<void> {
-  const readAt = Date.now();
+  const sent = stampNow();
   try {
     const result = await withinTimeout(
       db.query<KeyRow>(`SELECT ${KEY_COLUMNS} FROM api_keys WHERE key_prefix = $1`, [prefix]),
       API_KEYS_QUERY_TIMEOUT_MS,
       "api_keys query",
     );
-    applyAnswer(store.findByPrefix(prefix), result.rows.filter((r) => r.key_prefix === prefix), readAt);
-    noteAnswered(prefix, readAt);
+    applyAnswer(store.findByPrefix(prefix), result.rows.filter((r) => r.key_prefix === prefix), sent);
+    noteAnswered(prefix, sent.readAt);
   } catch (e) {
     lastFailedAt = Date.now();
     captureError(e, { source: "api-keys.lookup" });
@@ -499,14 +539,14 @@ export function loadApiKey(plaintext: string): Promise<void> {
  */
 export async function loadBusinessApiKeys(businessId: string): Promise<boolean> {
   if (!usingDb) return true;
-  const readAt = Date.now();
+  const sent = stampNow();
   try {
     const result = await withinTimeout(
       db.query<KeyRow>(`SELECT ${KEY_COLUMNS} FROM api_keys WHERE business_id = $1`, [businessId]),
       API_KEYS_QUERY_TIMEOUT_MS,
       "api_keys query",
     );
-    applyAnswer(store.forBusiness(businessId), result.rows.filter((r) => r.business_id === businessId), readAt);
+    applyAnswer(store.forBusiness(businessId), result.rows.filter((r) => r.business_id === businessId), sent);
     return true;
   } catch (e) {
     captureError(e, { source: "api-keys.business" });
@@ -547,7 +587,10 @@ export function apiKeyInsertParams(input: GeneratedApiKey): unknown[] {
  * checks it at once without reading it back.
  */
 export function holdIssuedApiKey(input: GeneratedApiKey): void {
-  store.put({ ...input.record, keyHash: hashApiKey(input.plaintext), readAt: Date.now() });
+  const held: StoredApiKey = { ...input.record, keyHash: hashApiKey(input.plaintext), readAt: 0, seq: 0 };
+  // The caller's write has committed: newer than the answer to any read sent before now.
+  markWritten(held);
+  store.put(held);
 }
 
 /**
@@ -561,10 +604,11 @@ export async function persistApiKey(input: GeneratedApiKey): Promise<boolean> {
     keyHash: hashApiKey(input.plaintext),
     // This instance's own write in flight: newer than any answer a lookup brings back meanwhile.
     readAt: Number.POSITIVE_INFINITY,
+    seq: Number.POSITIVE_INFINITY,
   };
   store.put(stored);
   if (!usingDb) {
-    stored.readAt = Date.now();
+    markWritten(stored);
     return true;
   }
   try {
@@ -573,7 +617,7 @@ export async function persistApiKey(input: GeneratedApiKey): Promise<boolean> {
       API_KEYS_WRITE_TIMEOUT_MS,
       "api_keys query",
     );
-    stored.readAt = Date.now();
+    markWritten(stored);
     return true;
   } catch (e) {
     store.remove(stored.id);
@@ -676,7 +720,7 @@ export async function revokeApiKey(args: { id: string; businessId: string }): Pr
     const held = store.get(id);
     if (!held || held.businessId !== args.businessId) return false;
     held.active = false;
-    held.readAt = Date.now();
+    markWritten(held);
   } else {
     const result = await withinTimeout(
       db.query<KeyRow>(
@@ -688,7 +732,7 @@ export async function revokeApiKey(args: { id: string; businessId: string }): Pr
     );
     const row = result.rows[0];
     if (!row) return false;
-    store.put(fromRow(row, Date.now(), store.get(id)));
+    store.put(fromRow(row, stampNow(), store.get(id)));
   }
   await audit({
     action: "api_key.revoked",

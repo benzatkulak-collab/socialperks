@@ -15,6 +15,10 @@
  *     on any instance is refused here within 30 seconds;
  *   - the dashboard reads the business's keys from the database, and a revoke
  *     is made in the database first, so either works on any instance;
+ *   - of two reads, the one sent later wins, even within one millisecond;
+ *     and a read sent before this instance's own write was answered never
+ *     undoes it: a key revoked here stays revoked, and a key being saved here
+ *     stays held;
  *   - a new key is handed out only once its row is in the database, and a
  *     revoke answers "revoked" only once the database says so; otherwise 503
  *     (an agent's key is made at its token exchange:
@@ -58,12 +62,27 @@ let writesHang = false;
 let readsFail = false;
 /** How many times the instances have read api_keys. */
 let readCount = 0;
+/** While set, a write to api_keys takes effect, and answers, only once this settles. */
+let writesHeld: Promise<void> | null = null;
+/**
+ * While set, a read of api_keys answers only once this settles, with the
+ * table as it was when the read was sent, as a Postgres read sees it.
+ */
+let readsHeld: Promise<void> | null = null;
+
+/** A promise to hold reads or writes with, and the function that lets them go. */
+function gate(): { opened: Promise<void>; open: () => void } {
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  return { opened, open };
+}
 
 /** Answer a statement about api_keys from `table`, as Postgres would; anything else finds nothing. */
 async function database(sql: string, params: unknown[] = []) {
   const statement = readApiKeysStatement(sql, params);
   if (statement.kind === "insert" || statement.kind === "update") {
     if (writesHang) await new Promise(() => {});
+    if (writesHeld) await writesHeld;
     if (writesFail) throw new Error("connection terminated");
   }
   switch (statement.kind) {
@@ -77,10 +96,13 @@ async function database(sql: string, params: unknown[] = []) {
       if (statement.setsInactive) for (const r of hit) r.active = false;
       return answer(hit.map((r) => pick(r, statement.returning)));
     }
-    case "select":
+    case "select": {
       readCount += 1;
       if (readsFail) throw new Error("connection terminated");
-      return answer(table.filter((r) => r[statement.column] === statement.value).map((r) => pick(r, statement.columns)));
+      const rows = table.filter((r) => r[statement.column] === statement.value).map((r) => pick(r, statement.columns));
+      if (readsHeld) await readsHeld;
+      return answer(rows);
+    }
   }
 }
 
@@ -173,6 +195,8 @@ beforeEach(() => {
   writesHang = false;
   readsFail = false;
   readCount = 0;
+  writesHeld = null;
+  readsHeld = null;
   dbQuery.mockReset();
   dbQuery.mockImplementation(database);
 });
@@ -257,6 +281,10 @@ describe("a key revoked on another instance", () => {
     const there = await startInstance();
     const key = await makeKeyOn(there);
     const here = await startInstance();
+    // The key check and the list below read the key in the same millisecond,
+    // as two quick requests often do: the list's later read must still win.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-29T20:00:00.000Z"));
     expect((await here.webhooks({ "x-api-key": key.plaintext })).status).toBe(200);
 
     expect(await there.keys.revokeApiKey({ id: key.id, businessId: BIZ })).toBe(true);
@@ -264,6 +292,92 @@ describe("a key revoked on another instance", () => {
 
     const listed = (await res.json()).data.keys.find((k: { id: string }) => k.id === key.id);
     expect(listed?.active).toBe(false);
+  });
+});
+
+describe("a key whose row is no longer in the database", () => {
+  it("leaves this instance's dashboard list at once, even when its key was checked in the same millisecond", async () => {
+    const there = await startInstance();
+    const key = await makeKeyOn(there);
+    const here = await startInstance();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-29T20:00:00.000Z"));
+    expect((await here.webhooks({ "x-api-key": key.plaintext })).status).toBe(200);
+
+    // Nothing in the app deletes a key's row: this one was removed by hand.
+    table = table.filter((r) => r.id !== key.id);
+    const res = await here.listKeys();
+
+    expect(res.status).toBe(200);
+    expect((await res.json()).data.keys.map((k: { id: string }) => k.id)).not.toContain(key.id);
+  });
+});
+
+describe("the dashboard's list read, answered after this instance's own write", () => {
+  // All of it within one millisecond: which answer is newer must not depend on the clock.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-29T20:00:00.000Z"));
+  });
+
+  const listedKey = async (res: Response, id: string) =>
+    (await res.json()).data.keys.find((k: { id: string }) => k.id === id) as { active: boolean } | undefined;
+
+  it("does not undo a revoke made here after the list was asked for", async () => {
+    const here = await startInstance();
+    const key = await makeKeyOn(here);
+    const heldReads = gate();
+    readsHeld = heldReads.opened;
+    const listing = here.listKeys(); // its read finds the key active
+    await pause();
+
+    expect((await here.revokeKey(key.id)).status).toBe(200);
+    heldReads.open();
+
+    expect((await listedKey(await listing, key.id))?.active).toBe(false);
+    expect((await here.webhooks({ "x-api-key": key.plaintext })).status).toBe(401);
+  });
+
+  it("does not undo a revoke made here that was answered after the list was asked for", async () => {
+    const here = await startInstance();
+    const key = await makeKeyOn(here);
+    const heldWrites = gate();
+    writesHeld = heldWrites.opened;
+    const revoking = here.revokeKey(key.id); // sent, not yet in the table
+    await pause();
+    const heldReads = gate();
+    readsHeld = heldReads.opened;
+    const listing = here.listKeys(); // its read still finds the key active
+    await pause();
+
+    heldWrites.open();
+    expect((await revoking).status).toBe(200);
+    heldReads.open();
+
+    expect((await listedKey(await listing, key.id))?.active).toBe(false);
+    expect((await here.webhooks({ "x-api-key": key.plaintext })).status).toBe(401);
+  });
+
+  it("does not drop a key being saved here when the list, read before the save, lacks it", async () => {
+    const here = await startInstance();
+    const heldWrites = gate();
+    writesHeld = heldWrites.opened;
+    const made = here.keys.createApiKey({ businessId: BIZ, agentName: "made-up agent", permissions: ["read", "write"] });
+    await pause();
+    const heldReads = gate();
+    readsHeld = heldReads.opened;
+    const listing = here.listKeys(); // its read finds no key yet
+    await pause();
+
+    heldReads.open();
+    expect((await listing).status).toBe(200);
+    heldWrites.open();
+    expect(await made.saved).toBe(true);
+
+    // This instance still holds the key it saved, so it lets it in without
+    // asking the database, even while the database cannot be read.
+    readsFail = true;
+    expect((await here.webhooks({ "x-api-key": made.plaintext })).status).toBe(200);
   });
 });
 
