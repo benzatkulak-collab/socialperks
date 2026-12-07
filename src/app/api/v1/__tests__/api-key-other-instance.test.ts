@@ -265,6 +265,10 @@ describe("a key revoked on another instance", () => {
     const there = await startInstance();
     const key = await makeKeyOn(there);
     const here = await startInstance();
+    // The key check and the list below read the key in the same millisecond,
+    // as two quick requests often do: the list's later read must still win.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-29T20:00:00.000Z"));
     expect((await here.webhooks({ "x-api-key": key.plaintext })).status).toBe(200);
 
     expect(await there.keys.revokeApiKey({ id: key.id, businessId: BIZ })).toBe(true);
@@ -272,6 +276,24 @@ describe("a key revoked on another instance", () => {
 
     const listed = (await res.json()).data.keys.find((k: { id: string }) => k.id === key.id);
     expect(listed?.active).toBe(false);
+  });
+});
+
+describe("a key whose row is no longer in the database", () => {
+  it("leaves this instance's dashboard list at once, even when its key was checked in the same millisecond", async () => {
+    const there = await startInstance();
+    const key = await makeKeyOn(there);
+    const here = await startInstance();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-29T20:00:00.000Z"));
+    expect((await here.webhooks({ "x-api-key": key.plaintext })).status).toBe(200);
+
+    // Nothing in the app deletes a key's row: this one was removed by hand.
+    table = table.filter((r) => r.id !== key.id);
+    const res = await here.listKeys();
+
+    expect(res.status).toBe(200);
+    expect((await res.json()).data.keys.map((k: { id: string }) => k.id)).not.toContain(key.id);
   });
 });
 
