@@ -4,12 +4,13 @@
  *
  * Seeded demo businesses live in seed data; real signed-up businesses live in
  * auth_users (keyed by `biz_<userId>`), so a business not in the seed is
- * looked up in the user store. A business found in neither has no name here:
- * callers show none rather than invent one.
+ * looked up there, as the table is now: a business that signed up on another
+ * instance is not in this instance's copy of the accounts. A business found in
+ * neither has no name here: callers show none rather than invent one.
  */
 
 import { createSeedData } from "@/lib/seed";
-import { ensureUsersSeeded, getUserByBusinessId } from "@/lib/auth/user-store";
+import { findUsersByBusinessIds, type UserRecord } from "@/lib/auth/user-store";
 
 export interface CampaignBusiness {
   name: string;
@@ -36,15 +37,14 @@ export async function getCampaignBusinesses(
   }
   if (unseeded.length === 0) return found;
 
-  let usersReady = true;
+  let accounts = new Map<string, UserRecord>();
   try {
-    // Hydrates the in-memory user map from Postgres on a cold start.
-    await ensureUsersSeeded();
+    accounts = await findUsersByBusinessIds(unseeded);
   } catch {
-    usersReady = false; // the names stay unknown; nothing is made up
+    // the names stay unknown; nothing is made up
   }
   for (const id of unseeded) {
-    const user = usersReady ? getUserByBusinessId(id) : undefined;
+    const user = accounts.get(id);
     found.set(id, user ? { name: user.name, avatar: "🏪", type: "", location: "" } : null);
   }
   return found;

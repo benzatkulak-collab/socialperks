@@ -10,8 +10,9 @@
  * Each change's audit_log row is waited for too: it is the record of which
  * admin did it, read by the founder console on any instance.
  *
- * Only the database is faked: the write under test waits on a promise each
- * test releases. All ids, names and emails here are made up.
+ * Only the database is faked: it holds the target's auth_users row, answers
+ * the route's read of it and its UPDATE, and the write under test waits on a
+ * promise each test releases. All ids, names and emails here are made up.
  */
 
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from "vitest";
@@ -30,43 +31,84 @@ vi.mock("@/lib/monitoring", () => ({ captureError: vi.fn() }));
 
 import { PATCH } from "../route";
 import { signJWT } from "@/lib/auth";
-import { ensureUsersSeeded, putUser, getUserByEmail, type UserRecord } from "@/lib/auth/user-store";
+import { ensureUsersSeeded, getUserByEmail, type UserRecord } from "@/lib/auth/user-store";
 
 const ADMIN_ID = "usr_test_users_admin";
 const TARGET_EMAIL = "users-target@example.test";
-
-/** Where each value sits in persistUser's INSERT parameters. */
-const COL = { email: 1, passwordHash: 3, role: 4, suspendedAt: 6, suspensionReason: 7 } as const;
 
 const ok = { rows: [], rowCount: 0, duration: 0 };
 
 let ip = 0;
 
-/** The target's auth_users row. */
+/** A statement the fake database was sent. */
+interface Sent {
+  sql: string;
+  params: unknown[];
+}
+
+/** The target's auth_users row, as the fake database holds it. */
+let targetRow: Record<string, unknown>;
+
+function rowOf(record: UserRecord): Record<string, unknown> {
+  return {
+    id: record.id,
+    email: record.email,
+    name: record.name,
+    password_hash: record.passwordHash,
+    role: record.role,
+    business_id: record.businessId,
+    suspended_at: record.suspendedAt,
+    suspension_reason: record.suspensionReason,
+    created_at: record.createdAt,
+  };
+}
+
+/** The value an UPDATE of auth_users sets this column to, or undefined when it leaves it alone. */
+function setTo({ sql, params }: Sent, column: string): unknown {
+  const m = new RegExp(`\\b${column}\\s*=\\s*\\$(\\d+)`).exec(sql);
+  return m ? params[Number(m[1]) - 1] : undefined;
+}
+
+/** The target's row read, or changed (each column the UPDATE sets), as Postgres would; anything else finds nothing. */
+function answer(sql: string, params: unknown[] = []) {
+  if (params[0] === TARGET_EMAIL && /^\s*select \* from auth_users where email = \$1/i.test(sql)) {
+    return { rows: [{ ...targetRow }], rowCount: 1, duration: 0 };
+  }
+  if (params[0] === TARGET_EMAIL && /^\s*update auth_users\b/i.test(sql)) {
+    for (const column of Object.keys(targetRow)) {
+      const value = setTo({ sql, params }, column);
+      if (value !== undefined) targetRow[column] = value;
+    }
+    return { rows: [{ ...targetRow }], rowCount: 1, duration: 0 };
+  }
+  return ok;
+}
+
+/** The target's auth_users row being changed. */
 const targetRowWrite = (sql: string, params?: unknown[]) =>
-  /^\s*insert into auth_users\b/i.test(sql) && params?.[COL.email] === TARGET_EMAIL;
+  /^\s*update auth_users\b/i.test(sql) && params?.[0] === TARGET_EMAIL;
 /** A row of audit_log. */
 const auditRowWrite = (sql: string) => /^\s*insert into audit_log\b/i.test(sql);
 
 /**
- * Every query finds nothing, except that each write `isHeld` picks out waits
- * until `release()` is called. `writes` holds each such write's parameters.
+ * The database answers as `answer` does, except that each write `isHeld`
+ * picks out waits until `release()` is called. `writes` holds each such write.
  */
 function holdWrites(isHeld: (sql: string, params?: unknown[]) => boolean): {
-  writes: unknown[][];
+  writes: Sent[];
   release: () => void;
 } {
-  const writes: unknown[][] = [];
+  const writes: Sent[] = [];
   let release!: () => void;
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
   dbQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
     if (isHeld(sql, params)) {
-      writes.push(params ?? []);
+      writes.push({ sql, params: params ?? [] });
       await held;
     }
-    return ok;
+    return answer(sql, params);
   });
   return { writes, release };
 }
@@ -80,7 +122,7 @@ const pause = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
 async function answerWhileWriteHeld(
   send: () => Promise<Response>,
   isHeld: (sql: string, params?: unknown[]) => boolean = targetRowWrite,
-): Promise<{ answeredBeforeWrite: boolean; res: Response; writes: unknown[][] }> {
+): Promise<{ answeredBeforeWrite: boolean; res: Response; writes: Sent[] }> {
   const { writes, release } = holdWrites(isHeld);
   let answered = false;
   const pending = send().then((res) => {
@@ -134,10 +176,10 @@ beforeAll(async () => {
   await ensureUsersSeeded();
 });
 
-beforeEach(async () => {
+beforeEach(() => {
   dbQuery.mockReset();
   dbQuery.mockResolvedValue(ok);
-  await putUser({ ...target });
+  targetRow = rowOf(target);
 });
 
 afterEach(() => {
@@ -152,18 +194,18 @@ describe("PATCH /api/v1/admin/users waits for the account's row to be written", 
 
     expect(answeredBeforeWrite).toBe(false);
     expect(res.status).toBe(200);
-    expect(writes[0][COL.suspendedAt]).toEqual(expect.any(String));
-    expect(writes[0][COL.suspensionReason]).toBe("test reason");
+    expect(setTo(writes[0], "suspended_at")).toEqual(expect.any(String));
+    expect(setTo(writes[0], "suspension_reason")).toBe("test reason");
   });
 
   it("answers a lifted suspension only after the row says active", async () => {
-    await putUser({ ...target, suspendedAt: "2026-03-02T09:00:00.000Z", suspensionReason: "earlier" });
+    targetRow = rowOf({ ...target, suspendedAt: "2026-03-02T09:00:00.000Z", suspensionReason: "earlier" });
 
     const { answeredBeforeWrite, res, writes } = await answerWhileWriteHeld(() => patch({ action: "unsuspend" }));
 
     expect(answeredBeforeWrite).toBe(false);
     expect(res.status).toBe(200);
-    expect(writes[0][COL.suspendedAt]).toBeNull();
+    expect(setTo(writes[0], "suspended_at")).toBeNull();
   });
 
   it("answers a role change only after the row carries the new role", async () => {
@@ -173,7 +215,7 @@ describe("PATCH /api/v1/admin/users waits for the account's row to be written", 
 
     expect(answeredBeforeWrite).toBe(false);
     expect(res.status).toBe(200);
-    expect(writes[0][COL.role]).toBe("influencer");
+    expect(setTo(writes[0], "role")).toBe("influencer");
   });
 
   it("answers a password reset only after the row carries the new hash", async () => {
@@ -183,8 +225,8 @@ describe("PATCH /api/v1/admin/users waits for the account's row to be written", 
 
     expect(answeredBeforeWrite).toBe(false);
     expect(res.status).toBe(200);
-    expect(writes[0][COL.passwordHash]).not.toBe(target.passwordHash);
-    expect(writes[0][COL.passwordHash]).toBe(getUserByEmail(TARGET_EMAIL)?.passwordHash);
+    expect(setTo(writes[0], "password_hash")).not.toBe(target.passwordHash);
+    expect(setTo(writes[0], "password_hash")).toBe(getUserByEmail(TARGET_EMAIL)?.passwordHash);
   });
 });
 
@@ -199,6 +241,6 @@ describe("PATCH /api/v1/admin/users waits for the change's audit row to be writt
 
     expect(answeredBeforeWrite).toBe(false);
     expect(res.status).toBe(200);
-    expect(writes[0][0]).toBe(action);
+    expect(writes[0].params[0]).toBe(action);
   });
 });

@@ -90,16 +90,18 @@ function scoreUser(s: UserRiskSignal): { score: number; reasons: string[] } {
 }
 
 async function suspendUser(userId: string, reason: string): Promise<boolean> {
-  // The user store keys on email, not id, so we need to resolve.
+  // The user store keys on email, not id, so we need to resolve. Both are read
+  // and written in auth_users: an account made on another instance is not in
+  // this instance's copy, and updateUser writes only the suspension.
   try {
     const mod = await import("@/lib/auth/user-store");
-    const user = mod.getUserById(userId);
+    const user = await mod.findUserById(userId);
     if (!user) return false;
-    await mod.updateUser(user.email, {
+    const suspended = await mod.updateUser(user.email, {
       suspendedAt: new Date().toISOString(),
       suspensionReason: `[auto] ${reason}`,
     });
-    return true;
+    return suspended !== null;
   } catch {
     return false;
   }
