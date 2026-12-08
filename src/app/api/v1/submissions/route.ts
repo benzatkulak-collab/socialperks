@@ -295,9 +295,14 @@ export const POST = withTiming(async (req: NextRequest) => {
   // the difference between "I set up Social Perks" and "Social Perks is
   // working." Fires once per campaign (subsequent submissions don't
   // trigger; we don't want to spam).
+  //
+  // Awaited, so it is sent before the route answers: on Netlify, work left
+  // running after the answer can be cut off when the function is frozen. It
+  // runs once per campaign, a send gives up after 5 s (SEND_TIMEOUT_MS), and
+  // a failure is reported, never answered to the customer.
   if (campaignBusinessId) {
-    void notifyFirstSubmission(cv.data, campaignBusinessId).catch((e) => {
-      console.error("[submissions] first-submission notify failed:", e instanceof Error ? e.message : e);
+    await notifyFirstSubmission(cv.data, campaignBusinessId).catch((e) => {
+      captureError(e, { source: "submissions.first_post_email", campaignId: cv.data, businessId: campaignBusinessId });
     });
   }
 
@@ -426,13 +431,16 @@ async function notifyFirstSubmission(campaignId: string, businessId: string): Pr
       // started in serverless, so an enqueued job is silently never delivered.
       // This activation email ("you got your first customer post!") is the
       // value-proof moment, so send it inline best-effort like auth/webhook do.
-      const { emailProvider } = await import("@/lib/email");
-      await emailProvider.send({
-        to: business.email,
-        subject: "🎉 Your campaign just got its first customer post",
-        html: `<p>${message.replace(/\n/g, "<br>")}</p>`,
-        text: message,
-      });
+      const { emailProvider, assertSent } = await import("@/lib/email");
+      assertSent(
+        await emailProvider.send({
+          to: business.email,
+          subject: "🎉 Your campaign just got its first customer post",
+          html: `<p>${message.replace(/\n/g, "<br>")}</p>`,
+          text: message,
+        }),
+        "The first-post email",
+      );
     }
   } catch (e) {
     // Notification path is non-critical — never let it fail the submission.

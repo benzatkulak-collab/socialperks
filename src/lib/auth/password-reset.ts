@@ -13,7 +13,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { db, InMemoryConnection } from "@/lib/db/connection";
-import { emailProvider, passwordResetEmail } from "@/lib/email";
+import { emailProvider, assertSent, passwordResetEmail } from "@/lib/email";
 import { captureError } from "@/lib/monitoring";
 import { findUserByEmail, updateUser } from "./user-store";
 
@@ -83,13 +83,13 @@ export async function sendPasswordReset(email: string): Promise<void> {
     if (!account) return;
     userId = account.id;
     const token = await issueToken(account.email);
-    const result = await emailProvider.send({
-      to: account.email,
-      ...passwordResetEmail(account.name, resetLink(token)),
-    });
-    if (!result.success) {
-      throw new Error(`The password reset email was not sent: ${result.error ?? "the email provider refused it"}`);
-    }
+    assertSent(
+      await emailProvider.send({
+        to: account.email,
+        ...passwordResetEmail(account.name, resetLink(token)),
+      }),
+      "The password reset email",
+    );
   } catch (e) {
     captureError(e, { source: "auth.reset_password", userId });
   }

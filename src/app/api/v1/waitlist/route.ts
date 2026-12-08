@@ -16,7 +16,14 @@
 
 import type { NextRequest } from "next/server";
 import { ok, err, rateLimit, parseBody } from "../_shared";
-import { ResendEmailProvider, ConsoleEmailProvider, type EmailProvider } from "@/lib/email";
+import {
+  ResendEmailProvider,
+  ConsoleEmailProvider,
+  assertSent,
+  type EmailMessage,
+  type EmailProvider,
+} from "@/lib/email";
+import { captureError } from "@/lib/monitoring";
 import { validateEmail } from "@/lib/security/validate";
 import { logger } from "@/lib/logging";
 import { db, InMemoryConnection } from "@/lib/db/connection";
@@ -41,6 +48,21 @@ const waitlist = new Map<string, WaitlistEntry>();
 function getEmailProvider(): EmailProvider {
   if (process.env.RESEND_API_KEY) return new ResendEmailProvider();
   return new ConsoleEmailProvider();
+}
+
+/** Sends one email; a refusal or a failure is reported, never thrown. */
+async function sendReported(
+  provider: EmailProvider,
+  message: EmailMessage,
+  what: string,
+  source: string,
+): Promise<void> {
+  try {
+    assertSent(await provider.send(message), what);
+  } catch (e) {
+    // No address in the report: the visitor's is personal data.
+    captureError(e, { source });
+  }
 }
 
 function ip(req: NextRequest): string {
@@ -123,33 +145,48 @@ export async function POST(req: NextRequest) {
     waitlist.set(email, entry);
   }
 
-  // Best-effort emails — don't block the response
+  // Best-effort emails, sent before the route answers: on Netlify, work left
+  // running after the answer can be cut off when the function is frozen. The
+  // two go at once, a send gives up after 5 s (SEND_TIMEOUT_MS), and a failure
+  // is reported, never answered to the visitor.
   const provider = getEmailProvider();
   const adminTo = process.env.WAITLIST_NOTIFY_EMAIL;
+  const sends: Promise<void>[] = [];
 
   if (adminTo) {
-    void provider
-      .send({
-        to: adminTo,
-        subject: `[waitlist] ${email}${businessName ? ` — ${businessName}` : ""}`,
-        text: `New waitlist signup\n\nEmail: ${email}\nBusiness: ${businessName ?? "—"}\nCity: ${city ?? "—"}\nVertical: ${vertical}\nReferrer: ${referrer ?? "—"}\nIP: ${entry.ip}\nAt: ${entry.createdAt}`,
-        // Every field here is visitor-supplied (IP comes from a spoofable
-        // header), so escape it before it lands in HTML.
-        html: `<p><strong>New waitlist signup</strong></p><ul><li>Email: <code>${escapeHtml(email)}</code></li><li>Business: ${businessName ? escapeHtml(businessName) : "—"}</li><li>City: ${city ? escapeHtml(city) : "—"}</li><li>Vertical: ${vertical}</li><li>Referrer: ${referrer ? escapeHtml(referrer) : "—"}</li><li>IP: ${escapeHtml(entry.ip)}</li><li>At: ${entry.createdAt}</li></ul>`,
-      })
-      .catch((e) => logger.warn("waitlist admin notify failed", { error: String(e) }));
+    sends.push(
+      sendReported(
+        provider,
+        {
+          to: adminTo,
+          subject: `[waitlist] ${email}${businessName ? ` — ${businessName}` : ""}`,
+          text: `New waitlist signup\n\nEmail: ${email}\nBusiness: ${businessName ?? "—"}\nCity: ${city ?? "—"}\nVertical: ${vertical}\nReferrer: ${referrer ?? "—"}\nIP: ${entry.ip}\nAt: ${entry.createdAt}`,
+          // Every field here is visitor-supplied (IP comes from a spoofable
+          // header), so escape it before it lands in HTML.
+          html: `<p><strong>New waitlist signup</strong></p><ul><li>Email: <code>${escapeHtml(email)}</code></li><li>Business: ${businessName ? escapeHtml(businessName) : "—"}</li><li>City: ${city ? escapeHtml(city) : "—"}</li><li>Vertical: ${vertical}</li><li>Referrer: ${referrer ? escapeHtml(referrer) : "—"}</li><li>IP: ${escapeHtml(entry.ip)}</li><li>At: ${entry.createdAt}</li></ul>`,
+        },
+        "The waitlist admin notice",
+        "waitlist.admin_notice",
+      ),
+    );
   }
 
-  void provider
-    .send({
-      to: email,
-      subject: "You're on the Social Perks early-access list",
-      text: `Thanks for joining the early-access list.\n\nWe're starting with independent coffee shops${city ? ` in ${city}` : ""}. We'll reach out as soon as we have a slot for you.\n\n— Social Perks`,
-      // Sent to whatever address was submitted, so the city must be escaped —
-      // otherwise anyone can inject markup into a Social Perks email to a third party.
-      html: `<p>Thanks for joining the early-access list.</p><p>We're starting with independent coffee shops${city ? ` in <strong>${escapeHtml(city)}</strong>` : ""}. We'll reach out as soon as we have a slot for you.</p><p>— Social Perks</p>`,
-    })
-    .catch((e) => logger.warn("waitlist confirm email failed", { error: String(e) }));
+  sends.push(
+    sendReported(
+      provider,
+      {
+        to: email,
+        subject: "You're on the Social Perks early-access list",
+        text: `Thanks for joining the early-access list.\n\nWe're starting with independent coffee shops${city ? ` in ${city}` : ""}. We'll reach out as soon as we have a slot for you.\n\n— Social Perks`,
+        // Sent to whatever address was submitted, so the city must be escaped —
+        // otherwise anyone can inject markup into a Social Perks email to a third party.
+        html: `<p>Thanks for joining the early-access list.</p><p>We're starting with independent coffee shops${city ? ` in <strong>${escapeHtml(city)}</strong>` : ""}. We'll reach out as soon as we have a slot for you.</p><p>— Social Perks</p>`,
+      },
+      "The waitlist confirmation email",
+      "waitlist.confirm_email",
+    ),
+  );
+  await Promise.all(sends);
 
   logger.info("waitlist signup", { email, vertical, city });
   return ok({ added: true, email }, 201);

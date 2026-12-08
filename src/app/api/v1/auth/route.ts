@@ -30,7 +30,7 @@ import {
   verifyJWT,
 } from "@/lib/auth";
 import { createSeedData } from "@social-perks/shared/seed";
-import { emailProvider, welcomeEmail } from "@/lib/email";
+import { emailProvider, assertSent, welcomeEmail } from "@/lib/email";
 import { captureError } from "@/lib/monitoring";
 import { publishEvent } from "@/lib/webhooks/publish";
 import { trackReferralSignup, hydrateReferrals, persistReferral } from "@/lib/referrals";
@@ -417,13 +417,18 @@ export const POST = withTiming(async (req: NextRequest) => {
 
       // Welcome email — sent directly, NOT via the job queue. The queue's
       // worker (startAllQueues) is never started in serverless, so an enqueued
-      // job silently never sends. Awaited for the same reason putUser is: a
+      // job silently never sends. Awaited for the same reason createUser is: a
       // fire-and-forget call is killed when the function freezes after the
-      // response. A failed welcome email must never fail signup.
+      // response. A failed welcome email must never fail signup; it is
+      // reported, including a send the provider refused (success: false).
       try {
-        await emailProvider.send({ to: sanitizedEmail, ...welcomeEmail(sanitizedName) });
+        assertSent(
+          await emailProvider.send({ to: sanitizedEmail, ...welcomeEmail(sanitizedName) }),
+          "The welcome email",
+        );
       } catch (e) {
-        console.error("[auth] welcome email failed:", e instanceof Error ? e.message : e);
+        // No address in the report: the user id finds it.
+        captureError(e, { source: "auth.signup.welcome_email", userId });
       }
 
       publishEvent("user.created", { userId, email: sanitizedEmail, role: userRole });

@@ -134,31 +134,25 @@ export function audit(entry: AuditEntry): Promise<void> {
 }
 
 async function persistAuditEntry(entry: AuditEntry & { timestamp: string }): Promise<void> {
-  // Note: relies on the audit_log table existing in Postgres. We define
-  // it in the schema but if the migration hasn't been run, this swallows
-  // the error and logs to console only — no impact on the operation
-  // being audited.
-  try {
-    await db.query(
-      // meta goes in as JSON text cast to jsonb, or it is stored as a JSON
-      // string (see src/lib/db/jsonb.ts).
-      `INSERT INTO audit_log (action, actor, business_id, resource_id, ok, ip, meta, occurred_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb, $8)`,
-      [
-        entry.action,
-        entry.actor,
-        entry.businessId ?? null,
-        entry.resourceId ?? null,
-        entry.ok,
-        entry.ip ?? null,
-        JSON.stringify(entry.meta ?? {}),
-        entry.timestamp,
-      ]
-    );
-  } catch {
-    // Most likely cause: audit_log table not yet migrated. Don't crash;
-    // the console log captures the entry regardless.
-  }
+  // A failed write (the audit_log table not migrated yet, a database that
+  // cannot be reached) rejects here, and audit() logs it: the operation being
+  // audited is not affected, and the console line above still has the entry.
+  await db.query(
+    // meta goes in as JSON text cast to jsonb, or it is stored as a JSON
+    // string (see src/lib/db/jsonb.ts).
+    `INSERT INTO audit_log (action, actor, business_id, resource_id, ok, ip, meta, occurred_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::text::jsonb, $8)`,
+    [
+      entry.action,
+      entry.actor,
+      entry.businessId ?? null,
+      entry.resourceId ?? null,
+      entry.ok,
+      entry.ip ?? null,
+      JSON.stringify(entry.meta ?? {}),
+      entry.timestamp,
+    ]
+  );
 }
 
 /** Test helper. */

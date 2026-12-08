@@ -23,6 +23,7 @@ import { captureError } from "@/lib/monitoring";
 import { findBusinessAccount } from "@/lib/auth/user-store";
 import {
   emailProvider,
+  assertSent,
   subscriptionStartedEmail,
   checkoutAbandonedEmail,
 } from "@/lib/email";
@@ -215,10 +216,13 @@ export const POST = withTiming(async (req: NextRequest) => {
             // started in serverless, so an enqueued email silently never
             // sends. This block is best-effort try/caught (above), so a
             // failed email never fails the webhook.
-            await emailProvider.send({
-              to: business.email,
-              ...subscriptionStartedEmail(business.name, plan, billingPeriod),
-            });
+            assertSent(
+              await emailProvider.send({
+                to: business.email,
+                ...subscriptionStartedEmail(business.name, plan, billingPeriod),
+              }),
+              "The welcome email",
+            );
           }
         } catch (e) {
           captureError(e, { source: "billing.webhook.welcome_email", eventId, businessId });
@@ -367,10 +371,13 @@ export const POST = withTiming(async (req: NextRequest) => {
 
           // Direct send — the job queue worker is never started in
           // serverless, so an enqueued email silently never sends.
-          await emailProvider.send({
-            to: email,
-            ...checkoutAbandonedEmail(name, plan, billingPeriod, resumeUrl),
-          });
+          assertSent(
+            await emailProvider.send({
+              to: email,
+              ...checkoutAbandonedEmail(name, plan, billingPeriod, resumeUrl),
+            }),
+            "The abandoned-checkout email",
+          );
 
           console.warn(
             `[Billing Webhook] Sent abandoned-checkout email for businessId=${businessId} plan=${plan}`

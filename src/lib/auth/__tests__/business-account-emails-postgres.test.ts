@@ -21,7 +21,7 @@ import postgres from "postgres";
 import { NextRequest } from "next/server";
 
 const { send, captureError } = vi.hoisted(() => ({
-  send: vi.fn(async () => ({ id: "email_madeup" })),
+  send: vi.fn(async () => ({ success: true, messageId: "email_madeup" })),
   captureError: vi.fn(),
 }));
 vi.mock("@/lib/email", async (importOriginal) => {
@@ -147,11 +147,6 @@ function launch(campaignId: string, businessId: string): void {
   });
 }
 
-/** Wait for the first-post email, which the route sends after it answers. */
-async function settle(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 150));
-}
-
 // In CI these tests must run: skipped there, the uuid lookup would pass again.
 it.runIf(process.env.CI)("runs in CI, where TEST_DATABASE_URL is set, so the tests below are not skipped", () => {
   expect(SERVER, "TEST_DATABASE_URL is not set in CI").toBeTruthy();
@@ -236,15 +231,51 @@ describe.skipIf(!SERVER)("a business's own emails find its account on a real Pos
     );
   });
 
-  it("a campaign's first customer post emails the business's account", async () => {
+  it("a campaign's first customer post emails the business's account before the route answers", async () => {
     launch("camp_madeup_first_post_0001", BIZ);
 
     const res = await app.submissions.POST(proofFor("camp_madeup_first_post_0001"));
-    expect(res.status).toBe(201);
-    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1), { timeout: 2000 });
 
+    // Sent by the time the answer is: on Netlify, work left running after the
+    // answer can be cut off when the function is frozen.
+    expect(res.status).toBe(201);
+    expect(send).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledWith(
       expect.objectContaining({ to: OWNER_EMAIL, subject: expect.stringContaining("first customer post") }),
+    );
+  });
+
+  it("an email the provider refuses is reported, and the post and the checkout are still answered", async () => {
+    send.mockResolvedValueOnce({ success: false, messageId: "", error: "Resend API error: HTTP 422" } as never);
+    launch("camp_madeup_first_post_0003", BIZ);
+    const posted = await app.submissions.POST(proofFor("camp_madeup_first_post_0003"));
+
+    expect(posted.status).toBe(201);
+    expect(captureError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining("HTTP 422") }),
+      expect.objectContaining({ source: "submissions.first_post_email", businessId: BIZ }),
+    );
+
+    captureError.mockClear();
+    send.mockResolvedValueOnce({ success: false, messageId: "", error: "Resend API error: HTTP 422" } as never);
+    const res = await app.webhook.POST(
+      webhookReq(checkoutCompleted("evt_madeup_welcome_0002", "sub_madeup_welcome_0002", BIZ)),
+    );
+
+    expect(res.status).toBe(200);
+    expect(captureError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining("HTTP 422") }),
+      expect.objectContaining({ source: "billing.webhook.welcome_email", businessId: BIZ }),
+    );
+
+    captureError.mockClear();
+    send.mockResolvedValueOnce({ success: false, messageId: "", error: "Resend API error: HTTP 422" } as never);
+    const expired = await app.webhook.POST(webhookReq(checkoutExpired("evt_madeup_expired_0005", BIZ, null)));
+
+    expect(expired.status).toBe(200);
+    expect(captureError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining("HTTP 422") }),
+      expect.objectContaining({ source: "billing.webhook.abandoned_checkout_email", businessId: BIZ }),
     );
   });
 
@@ -254,7 +285,6 @@ describe.skipIf(!SERVER)("a business's own emails find its account on a real Pos
     );
     launch("camp_madeup_first_post_0002", "biz_usr_0000000000000000");
     const posted = await app.submissions.POST(proofFor("camp_madeup_first_post_0002"));
-    await settle();
 
     expect(res.status).toBe(200);
     expect(posted.status).toBe(201);

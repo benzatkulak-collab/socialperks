@@ -12,14 +12,18 @@ import { NextRequest } from "next/server";
 
 const sent: Array<{ to: string; subject: string; html: string; text: string }> = [];
 
-vi.mock("@/lib/email", () => {
+vi.mock("@/lib/email", async (importOriginal) => {
   class CapturingProvider {
     async send(message: { to: string; subject: string; html: string; text: string }) {
       sent.push(message);
       return { success: true, messageId: "msg_test" };
     }
   }
-  return { ConsoleEmailProvider: CapturingProvider, ResendEmailProvider: CapturingProvider };
+  return {
+    ...(await importOriginal<typeof import("@/lib/email")>()),
+    ConsoleEmailProvider: CapturingProvider,
+    ResendEmailProvider: CapturingProvider,
+  };
 });
 
 function signupReq(body: Record<string, unknown>, forwardedFor = "203.0.113.7"): NextRequest {
