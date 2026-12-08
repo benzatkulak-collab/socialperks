@@ -27,6 +27,18 @@ export interface EmailProvider {
   send(message: EmailMessage): Promise<SendResult>;
 }
 
+/**
+ * Throws when a send was refused. A provider answers a refusal (an HTTP
+ * error, a timeout, no API key) with `success: false` and never throws, so a
+ * caller that only awaits the send takes every refusal for a send. Call it in
+ * the caller's try, whose catch then reports the refusal.
+ */
+export function assertSent(result: SendResult, what: string): void {
+  if (!result.success) {
+    throw new Error(`${what} was not sent: ${result.error ?? "the email provider refused it"}`);
+  }
+}
+
 export interface EmailTemplate {
   subject: string;
   html: string;
@@ -58,6 +70,13 @@ export class ConsoleEmailProvider implements EmailProvider {
 
 // -- Resend Provider (production) ---------------------------------------------
 
+/**
+ * How long one Resend send may take, in ms. Routes await their emails before
+ * they answer, and a Netlify function has 10 s in all: a send that hangs is
+ * given up at half of that and answered as not sent.
+ */
+export const SEND_TIMEOUT_MS = 5000;
+
 export class ResendEmailProvider implements EmailProvider {
   private apiKey: string;
   private baseUrl: string;
@@ -76,10 +95,23 @@ export class ResendEmailProvider implements EmailProvider {
       };
     }
 
+    // A timer, not AbortSignal.timeout(): it is cleared the moment the send
+    // is done, and tests can drive it with fake timers.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS);
+    try {
+      return await this.post(message, controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async post(message: EmailMessage, signal: AbortSignal): Promise<SendResult> {
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}/emails`, {
         method: "POST",
+        signal,
         headers: {
           Authorization: `Bearer ${this.apiKey}`,
           "Content-Type": "application/json",
@@ -93,7 +125,10 @@ export class ResendEmailProvider implements EmailProvider {
         }),
       });
     } catch (err) {
-      // Network failure (DNS, timeout, connection refused, etc.)
+      if (signal.aborted) {
+        return { success: false, messageId: "", error: `Resend timed out after ${SEND_TIMEOUT_MS} ms` };
+      }
+      // Network failure (DNS, connection refused, etc.)
       const errorMessage =
         err instanceof Error ? err.message : "Network error";
       return {
