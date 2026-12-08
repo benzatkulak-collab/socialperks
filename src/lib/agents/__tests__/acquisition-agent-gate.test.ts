@@ -27,6 +27,10 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 const QUEUED: Array<{ to: string }> = [];
 const CONTACTED: string[] = [];
 
+// Hoisted so it's reachable inside the vi.mock factory (which is hoisted
+// before top-level variable declarations).
+const queueState = vi.hoisted(() => ({ shouldThrow: false }));
+
 // A fake Postgres-ish connection: NOT an InMemoryConnection, so the agent
 // treats it as a real durable DB and proceeds to query leads.
 class InMemoryConnection {}
@@ -50,6 +54,7 @@ vi.mock("@/lib/db/connection", () => ({
 vi.mock("@/lib/jobs/registry", () => ({
   emailQueue: {
     add: (job: { to: string }) => {
+      if (queueState.shouldThrow) throw new Error("Queue unavailable");
       QUEUED.push(job);
     },
   },
@@ -83,6 +88,7 @@ beforeEach(() => {
   QUEUED.length = 0;
   CONTACTED.length = 0;
   LEADS = [];
+  queueState.shouldThrow = false;
 });
 
 describe("acquisition agent — dry-run gate (with leads present)", () => {
@@ -208,5 +214,35 @@ describe("acquisition agent — outbound copy compliance", () => {
     // Plain text is NOT HTML — it should still have the raw values.
     expect(job.text).toContain("AT&T");
     expect(job.text).toContain("Fort <Wayne>");
+  });
+});
+
+describe("acquisition agent — queue error resilience", () => {
+  it("leaves a lead executed:false and uncontacted when emailQueue.add throws", async () => {
+    // If the queue is down and add() throws, the outer try/catch must absorb
+    // the error and leave the lead with executed:false and no contacted_at
+    // stamp, so the next tick can safely retry without double-sending.
+    LEADS = [hotLead(0)];
+    queueState.shouldThrow = true;
+
+    const decisions = await run(true, 5);
+
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0].executed).toBe(false);  // shown as not executed in the admin UI
+    expect(QUEUED).toHaveLength(0);             // no email enqueued
+    expect(CONTACTED).toHaveLength(0);          // contacted_at NOT stamped — lead retryable
+  });
+
+  it("continues processing subsequent leads after a queue error", async () => {
+    // A queue error on one lead must not abort the whole run.
+    LEADS = [hotLead(0), hotLead(1)];
+    queueState.shouldThrow = true;
+
+    const decisions = await run(true, 5);
+
+    expect(decisions).toHaveLength(2);
+    expect(decisions.every((d) => !d.executed)).toBe(true);
+    expect(QUEUED).toHaveLength(0);
+    expect(CONTACTED).toHaveLength(0);
   });
 });
