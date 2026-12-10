@@ -18,7 +18,7 @@
  */
 
 import type { NextRequest } from "next/server";
-import { ok, err, requireAuth, requireCsrf, rateLimit, parseBody, withTiming, serviceUnavailable, subscriptionsUnavailable } from "../../_shared";
+import { ok, err, requireAuth, requireCsrf, rateLimitShared, parseBody, withTiming, serviceUnavailable, subscriptionsUnavailable } from "../../_shared";
 import {
   isAcceptableRedirectUri,
   isValidScope,
@@ -38,7 +38,7 @@ interface ApproveBody {
 export const POST = withTiming(async (req: NextRequest) => {
   // Strict rate limit — this mints credentials. A leaked JWT shouldn't
   // be able to mint hundreds of keys in a burst.
-  const limited = rateLimit(req, "strict");
+  const limited = await rateLimitShared(req, "strict");
   if (limited) return limited;
 
   // CSRF — this is a browser-side mutating call from the consent page.

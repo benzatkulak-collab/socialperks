@@ -843,6 +843,28 @@ export const SCHEMA = {
   },
 
   // ═══════════════════════════════════════════════════════════════════════════
+  // RATE LIMIT HITS
+  // How many requests one address made to one route in one window
+  // (src/lib/security/shared-rate-limit.ts). In the database so the limit on
+  // sign-in, password reset and key minting holds across serverless
+  // instances; each instance's own counter alone resets on every cold start.
+  // Rows older than an hour are cleared as new hits arrive.
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  rate_limit_hits: {
+    columns: {
+      bucket_key: { type: "varchar(255)", nullable: false },
+      window_start: { type: "timestamptz", nullable: false },
+      hits: { type: "int", nullable: false, default: "1" },
+    },
+    indexes: [
+      { columns: ["bucket_key", "window_start"], unique: true, name: "rate_limit_hits_pkey" },
+      { columns: ["window_start"], unique: false, name: "rate_limit_hits_window_idx" },
+    ],
+    relations: [],
+  },
+
+  // ═══════════════════════════════════════════════════════════════════════════
   // PASSWORD RESET TOKENS
   // A reset link, until it is used or its hour is up (src/lib/auth/password-reset.ts).
   // In the database so a link sent by one serverless instance works on any.

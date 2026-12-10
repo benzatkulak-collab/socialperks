@@ -11,7 +11,7 @@
 
 import type { NextRequest } from "next/server";
 import { ok, err, requireAuth,
-  requireCsrf, rateLimit, parseBody, withTiming, requireBusinessApiKeys, apiKeysUnavailable, subscriptionsUnavailable } from "../_shared";
+  requireCsrf, rateLimit, rateLimitShared, parseBody, withTiming, requireBusinessApiKeys, apiKeysUnavailable, subscriptionsUnavailable } from "../_shared";
 import { createApiKey, listApiKeysForBusiness } from "@/lib/auth/api-keys";
 import { getBusinessPlan, checkFeatureAccess } from "@/lib/billing/enforcement";
 import { hydrateSubscriptions } from "@/lib/billing/store";
@@ -62,7 +62,7 @@ export const GET = withTiming(async (req: NextRequest) => {
 export const POST = withTiming(async (req: NextRequest) => {
   // Aggressive rate limit on creation: a stolen JWT shouldn't be able to
   // mint a thousand keys. Strict tier = 10/min.
-  const limited = rateLimit(req, "strict");
+  const limited = await rateLimitShared(req, "strict");
   if (limited) return limited;
 
   // CSRF — enforce on mutating routes (PR: live audit found bypass)

@@ -15,6 +15,7 @@ import {
   err,
   getUser,
   rateLimit,
+  rateLimitShared,
   parseBody,
   withTiming,
   sessionNotCheckedYet,
@@ -325,11 +326,11 @@ export const POST = withTiming(async (req: NextRequest) => {
     newPassword?: string;
     referralCode?: string;
   }>(req);
-  if (body instanceof Response) return rateLimit(req, "strict") ?? body;
+  if (body instanceof Response) return (await rateLimitShared(req, "strict")) ?? body;
   // A JSON body that is not an object (null, a number, a string) is counted
   // like any other sign-in attempt, then refused.
   if (body === null || typeof body !== "object") {
-    return rateLimit(req, "strict") ?? err("INVALID_BODY", "Request body must be a JSON object", 400);
+    return (await rateLimitShared(req, "strict")) ?? err("INVALID_BODY", "Request body must be a JSON object", 400);
   }
 
   const action = body.action ?? "login";
@@ -342,7 +343,7 @@ export const POST = withTiming(async (req: NextRequest) => {
     const limited =
       action === "refresh" || action === "session"
         ? rateLimit(req, "standard", SESSION_BUCKET)
-        : rateLimit(req, "strict");
+        : await rateLimitShared(req, "strict");
     if (limited) return limited;
   }
 

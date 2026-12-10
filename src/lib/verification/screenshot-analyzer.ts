@@ -18,7 +18,7 @@ import {
   type ImageType,
   type ExifData,
 } from "./image-parser";
-import { isSafeUrl } from "@/lib/security/url";
+import { assertSafeUrl } from "@/lib/security/url";
 import {
   hashImage,
   findSimilarImages,
@@ -134,12 +134,16 @@ export async function analyzeScreenshotUrl(url: string): Promise<ScreenshotAnaly
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10_000);
 
-    // SECURITY: SSRF guard. Reject internal-IP URLs and disable
-    // redirect-follow.
-    const safety = isSafeUrl(url);
-    if (safety !== null) {
-      warnings.push(`Unsafe URL: ${safety}`);
-      return emptyAnalysis(0, `Unsafe URL: ${safety}`, checks, warnings);
+    // SECURITY: SSRF guard. Reject internal-IP URLs, including a hostname
+    // whose DNS points at one (isSafeUrl alone checks only literal IPs), and
+    // disable redirect-follow.
+    try {
+      await assertSafeUrl(url);
+    } catch (unsafe) {
+      clearTimeout(timeout);
+      const reason = (unsafe instanceof Error ? unsafe.message : String(unsafe)).replace(/^Unsafe URL: /, "");
+      warnings.push(`Unsafe URL: ${reason}`);
+      return emptyAnalysis(0, `Unsafe URL: ${reason}`, checks, warnings);
     }
     response = await fetch(url, {
       signal: controller.signal,
