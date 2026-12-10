@@ -1,6 +1,6 @@
 type RateLimitTier = 'strict' | 'standard' | 'relaxed' | 'public';
 
-interface RateLimitConfig {
+export interface RateLimitConfig {
   maxRequests: number;
   windowMs: number;
 }
@@ -80,6 +80,16 @@ export function checkRateLimit(
     resetAt: entry.resetAt,
     limit: config.maxRequests,
   };
+}
+
+/** A tier's limit and window, for counters kept outside this instance. */
+export function tierConfig(tier: RateLimitTier): RateLimitConfig {
+  return TIER_CONFIGS[tier];
+}
+
+/** True when tests asked for every request to be allowed (never in production). */
+export function rateLimitBypassed(): boolean {
+  return BYPASS_ENABLED;
 }
 
 export function rateLimitHeaders(result: ReturnType<typeof checkRateLimit>): Record<string, string> {

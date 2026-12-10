@@ -27,6 +27,8 @@ import {
 import { validateCsrfToken } from "@/lib/security/csrf";
 import { metrics, METRIC } from "@/lib/reliability/metrics";
 import { getClientIp } from "./_client-ip";
+import { countSharedHit } from "@/lib/security/shared-rate-limit";
+import { captureError } from "@/lib/monitoring";
 
 export { getClientIp };
 
@@ -540,6 +542,40 @@ export function rateLimit(
     return err("RATE_LIMIT_EXCEEDED", "Too many requests", 429, rateLimitHeaders(result));
   }
   return null; // allowed
+}
+
+/**
+ * The same limit as rateLimit(), held across every serverless instance: the
+ * hit is counted in this instance's memory and in Postgres, and refused when
+ * either is over the limit. For the routes an attacker would hammer: sign-in,
+ * sign-up, password reset and minting credentials.
+ *
+ * When Postgres can't count the hit, the failure is reported and this
+ * instance's own count decides, as before. Those routes need the database
+ * themselves, so a request that gets past here then answers 503.
+ */
+export async function rateLimitShared(
+  req: NextRequest,
+  tier: RateLimitTier = "strict",
+  bucket?: string
+): Promise<NextResponse | null> {
+  const local = rateLimit(req, tier, bucket);
+  if (local) return local;
+
+  const ip = getClientIp(req);
+  const path = new URL(req.url).pathname;
+  const endpoint = bucket ? `${path}#${bucket}` : path;
+  let result: Awaited<ReturnType<typeof countSharedHit>>;
+  try {
+    result = await countSharedHit(`${ip}:${endpoint}`, tier);
+  } catch (e) {
+    captureError(e, { source: "rate_limit.shared" });
+    return null;
+  }
+  if (!result || result.allowed) return null;
+
+  metrics.increment(METRIC.RATE_LIMIT_HIT, 1, { endpoint, tier });
+  return err("RATE_LIMIT_EXCEEDED", "Too many requests", 429, rateLimitHeaders(result));
 }
 
 // ─── Body Parsing ────────────────────────────────────────────────────────────
