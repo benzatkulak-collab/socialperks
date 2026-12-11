@@ -166,6 +166,86 @@ describe("acquisition agent — per-run send cap", () => {
   });
 });
 
+describe("acquisition agent — decision audit log shape", () => {
+  it("populates targetId, action, reason, and meta on each decision for admin UI review", async () => {
+    LEADS = [
+      {
+        email: "audit@example.com",
+        business_name: "Brew House",
+        city: "Denver",
+        vertical: "coffee_shops",
+        referrer: "partner",
+        // 5 days old — fresh, no age penalty
+        created_at: new Date(NOW.getTime() - 5 * 86_400_000).toISOString(),
+      },
+    ];
+
+    const decisions = await run(false, 25); // dry-run
+
+    expect(decisions).toHaveLength(1);
+    const d = decisions[0];
+
+    expect(d.targetId).toBe("audit@example.com");
+    expect(d.action).toBe("send-early-access-invite");
+    // referred + ICP + named + city = 0.30+0.30+0.20+0.10+0.05 = 0.95
+    expect(d.confidence).toBeCloseTo(0.95);
+    // reason must list all contributing factors
+    expect(d.reason).toContain("referred");
+    expect(d.reason).toContain("ICP vertical");
+    expect(d.reason).not.toBe("list signup only");
+
+    // meta carries the fields the admin UI renders per decision
+    expect(d.meta).toMatchObject({
+      businessName: "Brew House",
+      city: "Denver",
+      vertical: "coffee_shops",
+      referred: true,
+    });
+    expect(typeof (d.meta as Record<string, unknown>).ageDays).toBe("number");
+    expect((d.meta as Record<string, unknown>).ageDays).toBeCloseTo(5, 0);
+  });
+
+  it("sets reason to 'list signup only' and referred:false for a bare anonymous signup", async () => {
+    LEADS = [
+      {
+        email: "anon@example.com",
+        business_name: null,
+        city: null,
+        vertical: "restaurants",
+        referrer: null,
+        created_at: new Date(NOW.getTime() - 5 * 86_400_000).toISOString(),
+      },
+    ];
+
+    const decisions = await run(false, 25);
+
+    expect(decisions).toHaveLength(1);
+    const d = decisions[0];
+    expect(d.reason).toBe("list signup only");
+    expect((d.meta as Record<string, unknown>).referred).toBe(false);
+  });
+
+  it("below-threshold leads in live mode still appear in decisions with executed:false (admin can audit all candidates)", async () => {
+    // Cold leads score 0.30 — below the 0.55 threshold. The admin reviewing
+    // the dry-run log needs to see them to assess whether the threshold is too
+    // conservative or these leads should be excluded some other way.
+    LEADS = Array.from({ length: 4 }, (_, i) => ({
+      email: `cold${i}@example.com`,
+      business_name: null,
+      city: null,
+      vertical: "restaurants",
+      referrer: null,
+      created_at: new Date(NOW.getTime() - 5 * 86_400_000).toISOString(),
+    }));
+
+    const decisions = await run(true, 25); // live mode, but all below threshold
+
+    expect(decisions).toHaveLength(4);
+    expect(QUEUED).toHaveLength(0);
+    expect(decisions.every((d) => !d.executed)).toBe(true);
+  });
+});
+
 describe("acquisition agent — outbound copy compliance", () => {
   it("never offers a perk for a review (Google/Yelp/TripAdvisor reviews are banned)", async () => {
     LEADS = [hotLead(0)];
