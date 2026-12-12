@@ -166,6 +166,44 @@ describe("acquisition agent — per-run send cap", () => {
   });
 });
 
+describe("acquisition agent — decision ordering", () => {
+  it("returns decisions sorted by descending confidence so the registry's post-hoc slice mirrors sent emails", async () => {
+    // Three leads with distinct scores, delivered in ascending score order
+    // (oldest-first DB order) to prove the agent re-sorts them:
+    //   cold: 0.30  (bare signup, non-ICP — below threshold, not emailed)
+    //   mid:  0.55  (ICP + city — exactly at threshold, emailed in live)
+    //   hot:  0.95  (all bonuses — emailed in live)
+    // After ranking the decisions array must be highest-first so that the
+    // registry's post-hoc slice to maxActionsPerRun keeps the same leads
+    // the agent actually emailed, not a different set.
+    const coldRaw = {
+      email: "cold@example.com",
+      business_name: null,
+      city: null,
+      vertical: "other",
+      referrer: null,
+      created_at: new Date(NOW.getTime() - 5 * 86_400_000).toISOString(),
+    };
+    const midRaw = {
+      email: "mid@example.com",
+      business_name: null,
+      city: "Austin",
+      vertical: "coffee_shops",
+      referrer: null,
+      created_at: new Date(NOW.getTime() - 5 * 86_400_000).toISOString(),
+    };
+    LEADS = [coldRaw, midRaw, hotLead(99)]; // ascending score order in DB
+
+    const decisions = await run(false, 25); // dry-run — just checking order
+
+    expect(decisions).toHaveLength(3);
+    for (let i = 1; i < decisions.length; i++) {
+      expect(decisions[i].confidence).toBeLessThanOrEqual(decisions[i - 1].confidence);
+    }
+    expect(decisions[0].targetId).toBe("lead99@example.com");
+  });
+});
+
 describe("acquisition agent — outbound copy compliance", () => {
   it("never offers a perk for a review (Google/Yelp/TripAdvisor reviews are banned)", async () => {
     LEADS = [hotLead(0)];
