@@ -149,6 +149,61 @@ describe("acquisition agent — per-run send cap", () => {
     expect(QUEUED.map((q) => q.to)).toEqual(["lead99@example.com"]);
   });
 
+  it("picks the highest-confidence leads when cap < above-threshold count", async () => {
+    // Three leads all above the 0.55 threshold with distinct scores:
+    //   top  — 0.95 (referred + ICP + named + city)
+    //   mid  — 0.90 (referred + ICP + named, no city)
+    //   low  — 0.60 (referred only)
+    // DB returns them oldest-first; cap=2 must pick top+mid, not low.
+    // If the sort step were removed the loop would email all three that
+    // cleared the threshold (until the cap stops it at 2 of them), but
+    // in fetch order — meaning low (arriving last here) might be skipped
+    // while two duplicates of top are taken, or the selection becomes
+    // non-deterministic. The assertion that BOTH top and mid are present
+    // (and low is not) can only hold if ranking precedes capping.
+    LEADS = [
+      {
+        // low: 0.30 + 0.30 (referred) = 0.60
+        email: "low@example.com",
+        business_name: null,
+        city: null,
+        vertical: "restaurants",
+        referrer: "partner",
+        created_at: new Date(NOW.getTime() - 3 * 86_400_000).toISOString(),
+      },
+      {
+        // mid: 0.30 + 0.30 (referred) + 0.20 (ICP) + 0.10 (named) = 0.90
+        email: "mid@example.com",
+        business_name: "Mid Shop",
+        city: null,
+        vertical: "coffee_shops",
+        referrer: "partner",
+        created_at: new Date(NOW.getTime() - 4 * 86_400_000).toISOString(),
+      },
+      {
+        // top: 0.30 + 0.30 (referred) + 0.20 (ICP) + 0.10 (named) + 0.05 (city) = 0.95
+        email: "top@example.com",
+        business_name: "Top Shop",
+        city: "Portland",
+        vertical: "coffee_shops",
+        referrer: "partner",
+        created_at: new Date(NOW.getTime() - 5 * 86_400_000).toISOString(),
+      },
+    ];
+
+    const decisions = await run(true, 2);
+
+    // All three produce decisions (audit trail).
+    expect(decisions).toHaveLength(3);
+    // Only the two highest-scoring leads should be executed and emailed.
+    const sent = QUEUED.map((q) => q.to).sort();
+    expect(sent).toEqual(["mid@example.com", "top@example.com"]);
+    expect(decisions.filter((d) => d.executed)).toHaveLength(2);
+    // The low-scorer must appear in the audit trail but not be executed.
+    const lowDecision = decisions.find((d) => d.targetId === "low@example.com");
+    expect(lowDecision?.executed).toBe(false);
+  });
+
   it("emails nobody when every lead is below threshold", async () => {
     LEADS = Array.from({ length: 5 }, (_, i) => ({
       email: `cold${i}@example.com`,
