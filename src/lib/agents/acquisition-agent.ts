@@ -250,7 +250,7 @@ export const acquisitionAgent: Agent = {
           businessName: lead.businessName,
           city: lead.city,
           vertical: lead.vertical,
-          referred: Boolean(lead.referrer),
+          referred: Boolean(lead.referrer && lead.referrer.trim().length > 0),
           ageDays: Math.round((nowMs - new Date(lead.createdAt).getTime()) / 86_400_000),
         },
       });
