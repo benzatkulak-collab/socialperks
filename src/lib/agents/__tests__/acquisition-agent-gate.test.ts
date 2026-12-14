@@ -149,6 +149,30 @@ describe("acquisition agent — per-run send cap", () => {
     expect(QUEUED.map((q) => q.to)).toEqual(["lead99@example.com"]);
   });
 
+  it("picks by confidence, not fetch order, among multiple above-threshold leads", async () => {
+    // Three leads all above the 0.55 threshold, returned oldest-first by the
+    // DB (semi-hot first, then warm, then hot). With cap=1, only the
+    // highest-confidence lead should be sent — if ranking is broken and the
+    // agent falls back to fetch order, it would send semi-hot first instead.
+    //
+    //   semi-hot: referred only               → 0.30 + 0.30           = 0.60
+    //   warm:     ICP + city                  → 0.30 + 0.20 + 0.05    = 0.55
+    //   hot:      referred + ICP + named + city → 0.95 (all bonuses)
+    //
+    // Scores 0.60, 0.55, 0.95 — ranking places hot first; cap=1 sends only it.
+    // fetchLimit is min(1*4, 500) = 4, so all 3 rows are fetched.
+    const created = new Date(NOW.getTime() - 5 * 86_400_000).toISOString();
+    LEADS = [
+      { email: "semi-hot@example.com", business_name: null, city: null, vertical: "other", referrer: "blog", created_at: created },
+      { email: "warm@example.com", business_name: null, city: "Portland", vertical: "coffee_shops", referrer: null, created_at: created },
+      { email: "hot@example.com", business_name: "Drip Lab", city: "Portland", vertical: "coffee_shops", referrer: "partner", created_at: created },
+    ];
+
+    await run(true, 1);
+
+    expect(QUEUED.map((q) => q.to)).toEqual(["hot@example.com"]);
+  });
+
   it("emails nobody when every lead is below threshold", async () => {
     LEADS = Array.from({ length: 5 }, (_, i) => ({
       email: `cold${i}@example.com`,
