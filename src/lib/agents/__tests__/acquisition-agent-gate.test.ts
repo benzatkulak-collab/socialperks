@@ -167,6 +167,37 @@ describe("acquisition agent — per-run send cap", () => {
 });
 
 describe("acquisition agent — outbound copy compliance", () => {
+  it("anonymous lead (no businessName, no city) renders 'Hi there,' and the generic slot headline", async () => {
+    // The fallback `name ?? "there"` and the no-city cityClause branch are
+    // only exercised here; the sibling tests all use a named+city hotLead.
+    LEADS = [
+      {
+        email: "anon@example.com",
+        business_name: null,
+        city: null,
+        vertical: "other",
+        referrer: "partner", // 0.30 + 0.30 = 0.60 — clears the 0.55 gate
+        created_at: new Date(NOW.getTime() - 5 * 86_400_000).toISOString(),
+      },
+    ];
+
+    await run(true, 5);
+
+    expect(QUEUED).toHaveLength(1);
+    const job = QUEUED[0] as { subject: string; html: string; text: string };
+
+    // Fallback name renders in both formats.
+    expect(job.html).toContain("Hi there,");
+    expect(job.text).toContain("Hi there,");
+
+    // No-city branch uses the generic headline, not a city name.
+    expect(job.html).toContain("early-access slots right now");
+    expect(job.html).not.toMatch(/onboarding shops in/i);
+
+    // Compliance: anonymous invite must also avoid review-incentive language.
+    expect(job.html).not.toMatch(/a review/i);
+  });
+
   it("never offers a perk for a review (Google/Yelp/TripAdvisor reviews are banned)", async () => {
     LEADS = [hotLead(0)];
     const mod = await import("../acquisition-agent");
