@@ -161,8 +161,33 @@ describe("acquisition agent — per-run send cap", () => {
 
     const decisions = await run(true, 25);
 
+    // Guard against vacuous pass: decisions must exist before we assert none executed.
+    expect(decisions).toHaveLength(5);
     expect(QUEUED).toEqual([]);
     expect(decisions.every((d) => !d.executed)).toBe(true);
+  });
+
+  it("executes a lead scoring exactly at threshold (ICP + city = 0.55) in live mode", async () => {
+    // base 0.30 + ICP 0.20 + city 0.05 = 0.55 — the boundary case.
+    // The gate condition is `confidence >= threshold`, so equality must result
+    // in execution, not a skip.
+    LEADS = [
+      {
+        email: "boundary@example.com",
+        business_name: null,
+        city: "Austin",
+        vertical: "coffee_shops",
+        referrer: null,
+        created_at: new Date(NOW.getTime() - 5 * 86_400_000).toISOString(),
+      },
+    ];
+
+    const decisions = await run(true, 25);
+
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0].confidence).toBeCloseTo(0.55);
+    expect(decisions[0].executed).toBe(true);
+    expect(QUEUED).toHaveLength(1);
   });
 });
 
