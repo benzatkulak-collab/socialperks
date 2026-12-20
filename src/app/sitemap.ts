@@ -66,8 +66,17 @@ const STATIC_PATHS: { path: string; changeFrequency: MetadataRoute.Sitemap[numbe
   { path: "/terms",         changeFrequency: "yearly",  priority: 0.3 },
 ];
 
+/** When the marketing and reference pages' content last changed. */
+const CONTENT_UPDATED = new Date("2026-12-08T00:00:00Z");
+
 export default function sitemap(): MetadataRoute.Sitemap {
-  const now = new Date();
+  // A fixed date, not the build time. sitemap.xml is built once per deploy,
+  // so `new Date()` told every crawler that every page changed on each
+  // deploy, and they fetched every page (and its preview image) again. On
+  // Netlify Free each of those requests and bytes spends credits. Move this
+  // date forward when the copy of the pages that use it changes. Blog posts
+  // and answers keep their own dates.
+  const now = CONTENT_UPDATED;
   const staticEntries: MetadataRoute.Sitemap = STATIC_PATHS.map((p) => ({
     url: `${SITE_URL}${p.path}`,
     lastModified: now,
