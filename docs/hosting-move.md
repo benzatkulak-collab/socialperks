@@ -18,6 +18,17 @@
 >   Netlify → Deploys: a rollback costs no credits. Admin pages poll the
 >   server, and each poll spends credits, so none polls while its tab is
 >   hidden (`useLivePoll`), and System and Founder poll once a minute.
+> - **Credits run out even with no deploys** (found Dec 20, 2026). The
+>   Nov 23 to Dec 22 cycle spent 225 credits on 15 production deploys and
+>   about 4 credits a day on traffic (requests, bandwidth, functions), which
+>   kept running with deploys paused: Netlify added 30 credits on Dec 12,
+>   they were gone by Dec 19, and the site went offline until the Dec 22
+>   reset. Free plans can't buy more. So plan on ~120 credits a month of
+>   traffic and at most ~12 deploys; **Deploy to Netlify** stops at 8 per
+>   cycle (repo variable `NETLIFY_DEPLOYS_PER_CYCLE`, or tick
+>   **over_budget**). `robots.txt` turns away Bytespider and CCBot, bulk
+>   scrapers that send no visitors, and `sitemap.xml` keeps fixed dates so
+>   a deploy doesn't tell crawlers that every page changed.
 > - **Setup** (Netlify UI, "Import from Git"): pick "Configure manually",
 >   base directory `/`, build `npm run build`, publish `.next`. Netlify's
 >   Next.js runtime (v5) handles `output: "standalone"`. Local check:

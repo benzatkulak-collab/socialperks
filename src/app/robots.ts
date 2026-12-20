@@ -22,6 +22,9 @@ const AGENT_DISCOVERABLE_API_PATHS = [
   "/api/feed.json",
 ];
 
+/** Crawlers turned away from the whole site. See the rule in robots(). */
+const BULK_SCRAPERS = ["Bytespider", "CCBot"];
+
 export default function robots(): MetadataRoute.Robots {
   return {
     rules: [
@@ -29,13 +32,21 @@ export default function robots(): MetadataRoute.Robots {
       // We want LLMs and AI search products to know about Social Perks.
       // Listing them by name (rather than relying on the wildcard) makes
       // intent unambiguous to crawlers that look for explicit grants.
-      ...["GPTBot", "ChatGPT-User", "OAI-SearchBot", "ClaudeBot", "Claude-Web", "anthropic-ai", "PerplexityBot", "Google-Extended", "Applebot-Extended", "CCBot", "cohere-ai", "Bytespider", "DuckAssistBot"].map(
+      ...["GPTBot", "ChatGPT-User", "OAI-SearchBot", "ClaudeBot", "Claude-Web", "anthropic-ai", "PerplexityBot", "Google-Extended", "Applebot-Extended", "cohere-ai", "DuckAssistBot"].map(
         (userAgent) => ({
           userAgent,
           allow: ["/", ...AGENT_DISCOVERABLE_API_PATHS, "/llms.txt", "/.well-known/ai-plugin.json", "/AGENTS.md"],
           disallow: ["/dashboard", "/programs", "/campaigns", "/admin", "/reset-password", "/confirm-reset"],
         })
       ),
+      // ─── Bulk scrapers — kept out ───────────────────────────────────────
+      // The site runs on Netlify Free, where every request and every byte
+      // served spends credits, and the whole site pauses when the month's
+      // 300 run out. Bytespider (ByteDance) and CCBot (Common Crawl) re-fetch
+      // whole sites in bulk for training sets and send no visitors back, so
+      // they cost credits for nothing. The AI crawlers above that answer
+      // people's questions (and cite the page) stay welcome.
+      ...BULK_SCRAPERS.map((userAgent) => ({ userAgent, disallow: ["/"] })),
       // ─── General crawlers (Googlebot, Bingbot, etc.) ────────────────────
       {
         userAgent: "*",

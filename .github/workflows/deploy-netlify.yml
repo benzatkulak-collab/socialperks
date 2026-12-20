@@ -16,6 +16,17 @@
 # the site, roll back in Netlify → Deploys instead: a rollback costs no
 # credits.
 #
+# It also stops at a budget of production deploys per Netlify billing
+# cycle (default 8, repo variable NETLIFY_DEPLOYS_PER_CYCLE). The cycle
+# from Nov 23 to Dec 22, 2026 spent 225 credits on 15 deploys and about
+# 4 credits a day on traffic, deploys or not (the last 30 credits lasted
+# Dec 12 to Dec 19), and Netlify took the site offline on Dec 19. 300
+# credits less ~120 of traffic leaves room for about 12 deploys, so 8
+# keeps a margin. Tick "over_budget" to deploy past it on purpose. The
+# cycle starts on day NETLIFY_CYCLE_START_DAY of the month (default 22,
+# UTC). Deploys started by "[deploy]" in a commit message don't go
+# through here and aren't counted, so prefer this workflow.
+#
 # Needs, in GitHub → Settings → Secrets and variables → Actions:
 #   secret  NETLIFY_BUILD_HOOK_URL   Netlify → Project configuration →
 #                                    Build & deploy → Build hooks → main
@@ -28,6 +39,10 @@ on:
     inputs:
       force:
         description: "Deploy even if this commit was already sent (costs 15 credits)"
+        type: boolean
+        default: false
+      over_budget:
+        description: "Deploy even if this billing cycle's deploy budget is used up (costs 15 credits)"
         type: boolean
         default: false
 
@@ -68,8 +83,47 @@ jobs:
             echo "deploy=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Trigger the Netlify build hook
+      - name: Stay within this billing cycle's deploy budget
+        id: budget
         if: steps.check.outputs.deploy == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          OVER_BUDGET: ${{ inputs.over_budget }}
+          BUDGET: ${{ vars.NETLIFY_DEPLOYS_PER_CYCLE || '8' }}
+          CYCLE_DAY: ${{ vars.NETLIFY_CYCLE_START_DAY || '22' }}
+        run: |
+          if ! [[ "$BUDGET" =~ ^[0-9]+$ ]] || ! [[ "$CYCLE_DAY" =~ ^[0-9]+$ ]] || [ "$CYCLE_DAY" -lt 1 ] || [ "$CYCLE_DAY" -gt 28 ]; then
+            echo "::error::NETLIFY_DEPLOYS_PER_CYCLE must be a whole number and NETLIFY_CYCLE_START_DAY a day from 1 to 28."
+            exit 1
+          fi
+          day=$(printf '%02d' "$((10#$CYCLE_DAY))")
+          if [ "$(date -u +%-d)" -ge "$((10#$CYCLE_DAY))" ]; then
+            start="$(date -u +%Y-%m)-$day"
+          else
+            start="$(date -u -d "$(date -u +%Y-%m-01) -1 month" +%Y-%m)-$day"
+          fi
+          # Runs of this workflow since the cycle started whose build-hook
+          # step ran, i.e. deploys that were actually sent.
+          sent=0
+          for id in $(gh api "repos/$REPO/actions/workflows/deploy-netlify.yml/runs?created=>=$start&status=success&per_page=100" \
+              --jq ".workflow_runs[] | select(.id != $RUN_ID) | .id"); do
+            n=$(gh api "repos/$REPO/actions/runs/$id/jobs" \
+              --jq '[.jobs[].steps[]? | select(.name == "Trigger the Netlify build hook" and .conclusion == "success")] | length')
+            sent=$((sent + n))
+          done
+          echo "Deploys sent since $start: $sent of $BUDGET."
+          if [ "$sent" -ge "$BUDGET" ] && [ "$OVER_BUDGET" != "true" ]; then
+            echo "::warning::This billing cycle (from $start) already has $sent deploys, the budget is $BUDGET, so this run deploys nothing and spends no credits. Wait for the next cycle, roll back in Netlify for free, or run it with over_budget ticked."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            echo "Deploy $((sent + 1)) of $BUDGET this billing cycle (since $start)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Trigger the Netlify build hook
+        if: steps.check.outputs.deploy == 'true' && steps.budget.outputs.deploy == 'true'
         env:
           HOOK: ${{ secrets.NETLIFY_BUILD_HOOK_URL }}
         run: |
